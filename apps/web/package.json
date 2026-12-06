@@ -67,6 +67,7 @@
     "highlight.js": "^11.11.1",
     "jose": "^6.0.11",
     "lucide-react": "^0.511.0",
+    "mermaid": "^12.4.0",
     "next": "15.5.24",
     "postcss": "^8.5.3",
     "posthog-js": "^1.372.9",
@@ -93,7 +94,10 @@
     "defaults and fully supports es6-module"
   ],
   "devDependencies": {
+    "@testing-library/dom": "^10.4.2",
+    "@testing-library/react": "^16.3.3",
     "@types/turndown": "^5.0.6",
+    "jsdom": "^31.0.1",
     "sharp": "0.34.1",
     "tsx": "^4.21.0",
     "vitest": "^3.2.0"

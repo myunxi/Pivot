@@ -65,6 +65,32 @@ def test_defaults_are_applied() -> None:
     assert rule.retry == 0
     assert rule.permission_mode is None
     assert rule.model is None
+    assert rule.acceptance == ()
+    assert rule.human_review == ()
+
+
+def test_parses_acceptance_and_human_review() -> None:
+    payload = valid_payload()
+    payload["rules"][0]["acceptance"] = [
+        "  python3 scripts/validate.py samples/  ",
+        "python3 scripts/check_coverage.py",
+    ]
+    payload["rules"][0]["human_review"] = ["抽查 3–5 条业务正确性"]
+
+    rule = parse_ok(payload).rules[0]
+
+    assert rule.acceptance == (
+        "python3 scripts/validate.py samples/",
+        "python3 scripts/check_coverage.py",
+    )
+    assert rule.human_review == ("抽查 3–5 条业务正确性",)
+    assert parse_ok(payload).rule_payload(rule)["acceptance"] == [
+        "python3 scripts/validate.py samples/",
+        "python3 scripts/check_coverage.py",
+    ]
+    assert parse_ok(payload).rule_payload(rule)["human_review"] == [
+        "抽查 3–5 条业务正确性"
+    ]
 
 
 def test_read_only_claude_gets_auto_permission() -> None:
@@ -288,6 +314,30 @@ INVALID_CASES = [
         "only supported for claude",
     ),
     ({"target": "rule", "set": {"model": ""}}, "model"),
+    (
+        {"target": "rule", "set": {"acceptance": "npm test"}},
+        "acceptance must be a list of strings",
+    ),
+    (
+        {"target": "rule", "set": {"acceptance": [""]}},
+        "acceptance must be a list of non-empty strings",
+    ),
+    (
+        {"target": "rule", "set": {"acceptance": [1]}},
+        "acceptance must be a list of non-empty strings",
+    ),
+    (
+        {"target": "rule", "set": {"acceptance": ["a", "a"]}},
+        "duplicate acceptance item",
+    ),
+    (
+        {"target": "rule", "set": {"acceptance": ["x" * 1001]}},
+        "exceeds 1000 characters",
+    ),
+    (
+        {"target": "rule", "set": {"human_review": [{"text": "x"}]}},
+        "human_review must be a list of non-empty strings",
+    ),
     ({"target": "rule", "set": {"surprise": 1}}, "unknown field"),
 ]
 
@@ -308,3 +358,11 @@ def test_invalid_rules(case: dict[str, Any], needle: str) -> None:
 def test_parse_rules_rejects_non_object() -> None:
     with pytest.raises(RulesError, match="must be a JSON object"):
         parse_rules([])
+
+
+def test_rejects_too_many_acceptance_commands() -> None:
+    payload = valid_payload()
+    payload["rules"][0]["acceptance"] = [f"step-{index}" for index in range(21)]
+
+    with pytest.raises(RulesError, match="limit is 20"):
+        parse_rules(payload)

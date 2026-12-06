@@ -549,3 +549,67 @@ def test_requeue_only_steer_messages(store: LocalStore) -> None:
     assert _queue(unchanged) == {"status": "queued"}
     with pytest.raises(InstanceNotFoundError):
         store.requeue_user_message("missing-id")
+
+
+# ----------------------------------------------------------------------
+# Turns (the web turn rail)
+# ----------------------------------------------------------------------
+def test_list_user_turns_returns_only_user_messages_oldest_first(
+    store: LocalStore,
+) -> None:
+    instance_id = _register(store)
+    store.add_user_message(
+        agent_instance_id=instance_id, content="first", mark_as_read=False
+    )
+    store.add_agent_message(
+        agent_instance_id=instance_id, content="reply", requires_user_input=False
+    )
+    store.add_user_message(
+        agent_instance_id=instance_id, content="second", mark_as_read=False
+    )
+
+    turns = store.list_user_turns(instance_id)
+
+    assert [turn.content for turn in turns] == ["first", "second"]
+    assert all(turn.sender_type.upper() == "USER" for turn in turns)
+
+
+def test_list_user_turns_is_scoped_to_the_instance(store: LocalStore) -> None:
+    first = _register(store)
+    second = _register(store, project="/tmp/other")
+    store.add_user_message(agent_instance_id=first, content="mine", mark_as_read=False)
+    store.add_user_message(agent_instance_id=second, content="theirs", mark_as_read=False)
+
+    assert [t.content for t in store.list_user_turns(first)] == ["mine"]
+    assert [t.content for t in store.list_user_turns(second)] == ["theirs"]
+    assert store.list_user_turns("missing-instance") == []
+
+
+# ----------------------------------------------------------------------
+# Pin
+# ----------------------------------------------------------------------
+def test_patch_instance_pins_once_and_keeps_the_timestamp(
+    store: LocalStore,
+) -> None:
+    instance_id = _register(store)
+
+    pinned = store.patch_instance(instance_id, pinned=True)
+    assert pinned.pinned_at is not None
+    first_stamp = pinned.pinned_at
+
+    again = store.patch_instance(instance_id, pinned=True)
+    assert again.pinned_at == first_stamp
+
+
+def test_patch_instance_unpins_and_leaves_pin_alone_when_omitted(
+    store: LocalStore,
+) -> None:
+    instance_id = _register(store)
+    store.patch_instance(instance_id, pinned=True)
+
+    renamed = store.patch_instance(instance_id, name="renamed")
+    assert renamed.name == "renamed"
+    assert renamed.pinned_at is not None
+
+    unpinned = store.patch_instance(instance_id, pinned=False)
+    assert unpinned.pinned_at is None

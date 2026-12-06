@@ -10,6 +10,17 @@
 # it in a tight loop. The daemon already supervises the Next server, so the web
 # front end restarts on its own; supervising the daemon process itself is a
 # later enhancement.
+#
+# Do NOT restart Pivot by kickstarting this job. A restart stops the daemon and
+# every running agent session, and launchd would re-run the script under its
+# own supervision. Restart with a detached one-shot instead, so the restart
+# survives the caller (an agent session or a terminal that the restart closes):
+#
+#   nohup bash -c 'sleep 8; ./direct-down.sh; ./direct-up.sh' \
+#     >/tmp/pivot-restart.log 2>&1 &
+#
+# direct-up.sh is itself idempotent (it exits when the daemon is already up),
+# so the guard is about clearing the old daemon first, not about double starts.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

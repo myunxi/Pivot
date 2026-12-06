@@ -77,3 +77,12 @@ export function steerQueuedMessage(
 ): Promise<{ steered: boolean }> {
   return getBackendAPI(true).steerQueuedMessage(instanceId, messageId);
 }
+
+/**
+ * `GET /api/v1/agent-instances/{id}/turns` — every user turn in the session,
+ * oldest first. The turn rail needs the whole session, not just the loaded
+ * message window.
+ */
+export function getInstanceTurns(instanceId: string): Promise<MessageResponse[]> {
+  return getBackendAPI(true).getInstanceTurns(instanceId);
+}

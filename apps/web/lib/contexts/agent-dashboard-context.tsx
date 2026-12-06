@@ -10,6 +10,7 @@ import { useDesktopForegroundPresence } from '@/lib/hooks/use-desktop-foreground
 import type { NewMessageBody } from '@/lib/ws-client';
 import { useCurrentUserId } from '@/lib/hooks/use-current-user-id';
 import { addsSomeoneToRow } from '@/lib/session-people';
+import { mergeSessionOrder, rebaseSessionOrder } from '@/lib/session-order';
 import { useBillingSubscription } from '@/lib/billing-subscription';
 
 const AGENT_INSTANCE_PAGE_SIZE = 50;
@@ -17,6 +18,8 @@ const AGENT_INSTANCE_PAGE_SIZE = 50;
 interface AgentDashboardContextType {
   api: ReturnType<typeof getBackendAPI> | null;
   recentInstances: AgentInstanceResponse[];
+  /** Frozen recency per session id; WS messages do not reorder the sidebar. */
+  sessionOrder: ReadonlyMap<string, number>;
   billingSubscription: BillingSubscription | null;
   isLoading: boolean;
   isLoadingMoreInstances: boolean;
@@ -52,6 +55,13 @@ export function AgentDashboardProvider({ children }: AgentDashboardProviderProps
   // this provider (or another billing surface) doesn't fetch it again.
   const billingSubscription = useBillingSubscription(api !== null) ?? null;
   const [recentInstances, setRecentInstances] = useState<AgentInstanceResponse[]>([]);
+  const [sessionOrder, setSessionOrder] = useState<Map<string, number>>(() => new Map());
+
+  // Backs the orphan-instance recovery in `onInstanceUpdated` — see below.
+  // A ref so the callback can read the latest list without depending on
+  // `recentInstances` (would otherwise re-create the callback per render).
+  const recentInstancesRef = useRef<AgentInstanceResponse[]>([]);
+  recentInstancesRef.current = recentInstances;
   const [isLoading, setIsLoading] = useState(true);
   const [isLoadingMoreInstances, setIsLoadingMoreInstances] = useState(false);
   const [hasMoreInstances, setHasMoreInstances] = useState(false);
@@ -152,10 +162,15 @@ export function AgentDashboardProvider({ children }: AgentDashboardProviderProps
       }).catch(() => null);
 
       if (firstPage) {
-        setRecentInstances((prev) => {
-          if (prev.length === 0) return firstPage.items;
-          return mergeInstances(firstPage.items, prev.slice(firstPage.items.length));
-        });
+        const previous = recentInstancesRef.current;
+        const merged =
+          previous.length === 0
+            ? firstPage.items
+            : mergeInstances(firstPage.items, previous.slice(firstPage.items.length));
+        setRecentInstances(merged);
+        // A REST list is the only place the frozen order is rebased: window
+        // focus and explicit refreshes may move rows, WS messages may not.
+        setSessionOrder(rebaseSessionOrder(merged));
         setHasMoreInstances(firstPage.isPaginated ? firstPage.hasMore : false);
       }
     } catch (err) {
@@ -190,6 +205,7 @@ export function AgentDashboardProvider({ children }: AgentDashboardProviderProps
       });
 
       setRecentInstances((prevInstances) => mergeInstances(prevInstances, page.items));
+      setSessionOrder((previous) => mergeSessionOrder(previous, page.items));
       setHasMoreInstances(page.isPaginated ? page.hasMore : false);
 
     } catch (err) {
@@ -283,7 +299,20 @@ export function AgentDashboardProvider({ children }: AgentDashboardProviderProps
 
   const removeInstance = (instanceId: string) => {
     setRecentInstances((prevInstances) => prevInstances.filter((instance) => instance.id !== instanceId));
+    setSessionOrder((previous) => {
+      if (!previous.has(instanceId)) return previous;
+      const next = new Map(previous);
+      next.delete(instanceId);
+      return next;
+    });
   };
+
+  // Freeze the order for sessions first seen through any path (a WS
+  // `instance-created`, a detail fetch, an optimistic move). Known ids keep
+  // their original time, so neither a new message nor a re-render reorders.
+  useEffect(() => {
+    setSessionOrder((previous) => mergeSessionOrder(previous, recentInstances));
+  }, [recentInstances]);
 
   // Coalesce new-message patches during streaming bursts. Agent streaming can
   // produce 10-50 msg/s; without buffering, each one triggers a fresh sidebar
@@ -294,12 +323,6 @@ export function AgentDashboardProvider({ children }: AgentDashboardProviderProps
     new Map<string, { latest_message: string; latest_message_at: string }>(),
   );
   const messagePatchFlushTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  // Backs the orphan-instance recovery in `onInstanceUpdated` — see below.
-  // A ref so the callback can read the latest list without depending on
-  // `recentInstances` (would otherwise re-create the callback per render).
-  const recentInstancesRef = useRef<AgentInstanceResponse[]>([]);
-  recentInstancesRef.current = recentInstances;
 
   // Debounce flag for the orphan refresh. WS catch-up on reconnect can
   // deliver many `instance-update` frames before recentInstances is
@@ -368,7 +391,7 @@ export function AgentDashboardProvider({ children }: AgentDashboardProviderProps
         if (prev.some((i) => i.id === instance.id)) return prev;
         return [instance, ...prev];
       });
-
+      setSessionOrder((previous) => mergeSessionOrder(previous, [instance]));
     }, []),
     onInstanceUpdated: useCallback((update: Partial<AgentInstanceResponse> & { id: string }) => {
       // Read latest list via ref — keeps the callback identity stable across
@@ -424,6 +447,7 @@ export function AgentDashboardProvider({ children }: AgentDashboardProviderProps
   const value: AgentDashboardContextType = {
     api,
     recentInstances,
+    sessionOrder,
     billingSubscription,
     isLoading,
     isLoadingMoreInstances,

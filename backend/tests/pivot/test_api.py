@@ -393,3 +393,107 @@ def test_webhook_dispatch_and_dedupe(api) -> None:
     assert first.json()["status"] == "running"
     assert second.json()["status"] == "duplicate"
     assert api.client.post("/webhook", json={"type": "demo"}).status_code == 401
+
+
+def _dispatch(api) -> str:
+    created = api.client.post(
+        "/v1/tickets", headers=auth(), json={"type": "demo", "subject": "Task"}
+    ).json()
+    return str(created["ticket"]["id"])
+
+
+def _review_ticket(api) -> str:
+    ticket_id = _dispatch(api)
+    assert (
+        api.store.transition_ticket(
+            ticket_id, from_states={"running"}, state=TicketState.REVIEW
+        )
+        is not None
+    )
+    return ticket_id
+
+
+def test_ticket_detail_includes_result_and_acceptance(api) -> None:
+    ticket_id = _dispatch(api)
+    api.store.save_ticket_result(
+        ticket_id,
+        summary="完成",
+        result_md="# 完成\n\n正文",
+        result_json='{"status": "ok"}',
+        diff="## diff",
+        human_review=("抽查样本",),
+    )
+    api.store.add_acceptance_run(
+        ticket_id,
+        attempt=1,
+        command="pytest -q",
+        exit_code=0,
+        duration_ms=12,
+        output="1 passed",
+        log_path="/tmp/acc.log",
+        started_at="2026-11-19T00:00:00Z",
+        finished_at="2026-11-19T00:00:01Z",
+    )
+
+    detail = api.client.get(f"/v1/tickets/{ticket_id}", headers=auth()).json()
+
+    assert detail["result"]["summary"] == "完成"
+    assert detail["result"]["human_review"] == ["抽查样本"]
+    assert detail["result"]["collected_at"]
+    assert [run["command"] for run in detail["acceptance_runs"]] == ["pytest -q"]
+    assert detail["acceptance_runs"][0]["exit_code"] == 0
+
+
+def test_accept_route(api) -> None:
+    ticket_id = _review_ticket(api)
+
+    accepted = api.client.post(f"/v1/tickets/{ticket_id}/accept", headers=auth())
+
+    assert accepted.status_code == 200
+    assert accepted.json()["ticket"]["state"] == TicketState.DONE.value
+    assert api.store.list_audit(ticket_id)[0].action == "ticket.accepted"
+
+    again = api.client.post(f"/v1/tickets/{ticket_id}/accept", headers=auth())
+    assert again.status_code == 409
+    assert "expected review" in again.json()["error"]
+
+    missing = api.client.post("/v1/tickets/tkt-missing/accept", headers=auth())
+    assert missing.status_code == 404
+
+
+def test_reject_route_respawns(api) -> None:
+    ticket_id = _review_ticket(api)
+
+    rejected = api.client.post(
+        f"/v1/tickets/{ticket_id}/reject",
+        headers=auth(),
+        json={"feedback": "样本字段缺失"},
+    )
+
+    assert rejected.status_code == 200
+    assert rejected.json()["ticket"]["state"] == TicketState.RUNNING.value
+    assert len(api.pivot.spawns) == 2
+    assert "样本字段缺失" in api.pivot.sent[1][1]
+
+    again = api.client.post(
+        f"/v1/tickets/{ticket_id}/reject",
+        headers=auth(),
+        json={"feedback": "again"},
+    )
+    assert again.status_code == 409
+
+    missing = api.client.post(
+        "/v1/tickets/tkt-missing/reject", headers=auth(), json={"feedback": "x"}
+    )
+    assert missing.status_code == 404
+
+
+def test_reject_requires_non_blank_feedback(api) -> None:
+    ticket_id = _review_ticket(api)
+
+    blank = api.client.post(
+        f"/v1/tickets/{ticket_id}/reject", headers=auth(), json={"feedback": "  "}
+    )
+
+    assert blank.status_code == 422
+    assert api.store.require_ticket(ticket_id).state == TicketState.REVIEW.value

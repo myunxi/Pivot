@@ -23,7 +23,11 @@ import type { SessionUsage } from '@/lib/backend-api';
 import { SlashCommandSuggestions } from '@/components/dashboard/slash-command-suggestions';
 import { QueuedMessagesBar, type QueuedMessageItem } from '@/components/dashboard/queue-status';
 import { applySlashCommandSelection, commandInsertText, detectSlashCommand, slashCommandMatches } from '@/lib/slash-command-utils';
-import { shouldShowStopButton } from '@/lib/chat-composer';
+import {
+  composerSubmitBlocked,
+  shouldLockComposerInput,
+  shouldShowStopButton,
+} from '@/lib/chat-composer';
 import {
   activeReferences,
   addReference,
@@ -615,6 +619,9 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, ChatInputProps>(functi
   }, [message, slashCommands, setMessage]);
 
   const handleSendMessage = useCallback(() => {
+    // Enter while a POST is in flight must not clear the draft: the parent
+    // rejects the send, but the composer would already have emptied itself.
+    if (composerSubmitBlocked(isSending)) return;
     const trimmed = message.trim();
     const readyAttachments = pendingUploadsRef.current.filter(u => u.meta);
     const folderRefs = pendingFolderRefsRef.current;
@@ -657,7 +664,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, ChatInputProps>(functi
     requestAnimationFrame(() => {
       focusTextarea();
     });
-  }, [message, projectPath, sessionTaskId, onLinkTask, onSendMessage, clearDraft, focusTextarea]);
+  }, [message, projectPath, sessionTaskId, onLinkTask, onSendMessage, clearDraft, focusTextarea, isSending]);
 
   // Add-to-chat "+" → "Add files": open the system file picker. Deferred a
   // frame so the dropdown closes before the (focus-stealing) dialog opens.
@@ -975,7 +982,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, ChatInputProps>(functi
             onMentionOpenChange={handleMentionOpenChange}
             enterKeyHint="enter"
             placeholder={effectivePlaceholder}
-            disabled={disabled || !canSendMessage || isSending}
+            disabled={shouldLockComposerInput({ disabled, canSendMessage })}
             openMentionSignal={mentionSignal}
             openReferenceSignal={referenceSignal}
             className="w-full bg-transparent border-0 py-2 px-2 text-sm resize-none focus:outline-none focus:ring-0 disabled:cursor-not-allowed disabled:opacity-50 leading-5 placeholder:text-muted-foreground/50"

@@ -495,3 +495,42 @@ describe('distinctAgentNames', () => {
     expect(distinctAgentNames(list)).toEqual(['Claude Code', 'Codex']);
   });
 });
+
+describe('groupSessions frozen session order', () => {
+  it('keeps the order map time instead of the live latest_message_at', () => {
+    const a = make({ id: 'a', latest_message_at: '2026-06-01T00:00:00.000Z' });
+    const b = make({ id: 'b', latest_message_at: '2026-01-01T00:00:00.000Z' });
+    const order = new Map([
+      ['a', Date.parse('2026-01-01T00:00:00.000Z')],
+      ['b', Date.parse('2026-06-01T00:00:00.000Z')],
+    ]);
+    const groups = groupSessions([a, b], 'all', 'status', 'all', [], undefined, order);
+    expect(groups.flatMap((g) => g.instances.map((i) => i.id))).toEqual(['b', 'a']);
+  });
+
+  it('sinks closed sessions within a group even when their frozen time is newer', () => {
+    const closed = make({ id: 'closed', status: 'COMPLETED', project: '/p' });
+    const live = make({ id: 'live', status: 'ACTIVE', project: '/p' });
+    const order = new Map([
+      ['closed', 3_000],
+      ['live', 1_000],
+    ]);
+    const groups = groupSessions([closed, live], 'all', 'project', 'all', [], undefined, order);
+    expect(groups[0].instances.map((i) => i.id)).toEqual(['live', 'closed']);
+  });
+
+  it('places time groups by the frozen time, not the live timestamp', () => {
+    const now = Date.now();
+    const old = now - 40 * 86400000;
+    const a = make({ id: 'a', started_at: new Date(old).toISOString() });
+    const b = make({ id: 'b', started_at: new Date(old).toISOString() });
+    const order = new Map([
+      ['a', now],
+      ['b', old],
+    ]);
+    const groups = groupSessions([a, b], 'all', 'time', 'all', [], undefined, order);
+    const byKey = new Map(groups.map((g) => [g.key, g.instances.map((i) => i.id)]));
+    expect(byKey.get('TODAY')).toEqual(['a']);
+    expect(byKey.get('OLDER')).toEqual(['b']);
+  });
+});

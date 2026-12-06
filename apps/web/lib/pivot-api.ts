@@ -30,6 +30,10 @@ export interface PivotRule {
   retry: number;
   permission_mode?: string;
   model?: string;
+  /** Commands Pivot runs after the agent session ends. */
+  acceptance?: string[];
+  /** Checklist the human verifies before accepting. */
+  human_review?: string[];
 }
 
 export interface PivotTicket {
@@ -80,12 +84,40 @@ export interface PivotAuditEntry {
   created_at: string;
 }
 
+export interface PivotTicketResult {
+  summary: string | null;
+  result_md: string | null;
+  result_json: string | null;
+  diff: string | null;
+  human_review: string[];
+  collected_at: string;
+}
+
+export interface PivotAcceptanceRun {
+  id: string;
+  ticket_id: string;
+  attempt: number;
+  command: string;
+  exit_code: number | null;
+  duration_ms: number | null;
+  output: string | null;
+  log_path: string | null;
+  started_at: string;
+  finished_at: string | null;
+}
+
 export interface PivotTicketDetail {
   ticket: PivotTicket;
   event: PivotEvent | null;
   runs: PivotRun[];
   audit: PivotAuditEntry[];
+  result?: PivotTicketResult | null;
+  acceptance_runs?: PivotAcceptanceRun[];
   receipt: unknown;
+}
+
+export interface TicketDecisionResponse {
+  ticket: PivotTicket;
 }
 
 export type DispatchStatus = 'running' | 'deferred' | 'duplicate' | 'no_rule';
@@ -240,6 +272,33 @@ export function deleteTicket(id: string): Promise<DeleteTicketResponse> {
   return pivotFetch<DeleteTicketResponse>(`/tickets/${encodeURIComponent(id)}`, {
     method: 'DELETE',
   });
+}
+
+/** Human accepted the result: review → done. */
+export function acceptTicket(id: string): Promise<TicketDecisionResponse> {
+  return pivotFetch<TicketDecisionResponse>(
+    `/tickets/${encodeURIComponent(id)}/accept`,
+    { method: 'POST' },
+  );
+}
+
+/** Human rejected the result: respawn in the same worktree with feedback. */
+export function rejectTicket(
+  id: string,
+  feedback: string,
+): Promise<TicketDecisionResponse> {
+  return pivotFetch<TicketDecisionResponse>(
+    `/tickets/${encodeURIComponent(id)}/reject`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ feedback }),
+    },
+  );
+}
+
+/** States where the watcher/verifier may still move the ticket. */
+export function isWorkingState(state: string): boolean {
+  return state === 'spawning' || state === 'running' || state === 'verifying';
 }
 
 /** Tell the dashboard that rules.json changed, so open pages refetch. */

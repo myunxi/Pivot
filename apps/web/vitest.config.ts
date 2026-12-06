@@ -5,6 +5,9 @@ import { defineConfig } from 'vitest/config';
 // Unblocks the WebSocket client merge/dedupe unit tests, which are written as
 // pure functions so they need no DOM — `node` environment is sufficient.
 export default defineConfig({
+  // Component tests render JSX without an explicit `import React`; the
+  // automatic runtime keeps those files working under Vitest.
+  esbuild: { jsx: 'automatic' },
   resolve: {
     // Mirror the tsconfig `@/*` -> `./*` path alias.
     alias: {

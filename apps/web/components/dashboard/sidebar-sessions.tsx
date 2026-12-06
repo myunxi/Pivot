@@ -56,9 +56,9 @@ import { ProjectIcon } from '@/components/dashboard/task-ui';
 import { projectSettingsHref as settingsHrefForProject } from '@/lib/project-settings-route';
 import { useProjects } from '@/lib/use-projects';
 import {
-  formatSidebarTime,
   getSessionTitle,
 } from '@/components/dashboard/session-display';
+import { showsAwaitingInputDot } from '@/lib/session-row-indicators';
 import {
   AGENT_FILTER_STORAGE_KEY,
   CLOSED_STATUSES,
@@ -325,6 +325,7 @@ export function SidebarSessions({
   const livenessNow = useNow();
   const {
     recentInstances,
+    sessionOrder,
     isLoading,
     isLoadingMoreInstances,
     hasMoreInstances,
@@ -633,12 +634,12 @@ export function SidebarSessions({
   const sidebarGroups = useMemo(
     () =>
       withTeamOnlyGroups(
-        groupSessions(recentInstances, statusFilter, groupBy, agentFilter, projectOrder, projectsById),
+        groupSessions(recentInstances, statusFilter, groupBy, agentFilter, projectOrder, projectsById, sessionOrder),
         teamByProject,
         projectOrder,
         projectsById,
       ),
-    [recentInstances, statusFilter, groupBy, agentFilter, projectOrder, projectsById, teamByProject],
+    [recentInstances, statusFilter, groupBy, agentFilter, projectOrder, projectsById, teamByProject, sessionOrder],
   );
 
   // Bumped after a worktree is removed so the per-project git views refetch
@@ -1189,10 +1190,14 @@ export function SidebarSessions({
     // delete — is the owner's, so the menus keep only what is ours to do. Its
     // "awaiting input" is the owner's to-do too, so it gets no blue dot here.
     const foreign = !!instance.owner;
-    const unread = instance.status === 'AWAITING_INPUT' && !foreign;
+    const unread = showsAwaitingInputDot({
+      id: instance.id,
+      status: instance.status,
+      foreign,
+      selectedInstanceId,
+    });
     const pinned = Boolean(instance.pinned_at);
     const title = getSessionTitle(instance);
-    const time = formatSidebarTime(instance);
     const resumeReason = resumeBlockedReason(instance, liveState);
     const rowAgentProfile = instance.agent_profile_id
       ? (agentProfilesById.get(instance.agent_profile_id) ?? null)
@@ -1321,19 +1326,16 @@ export function SidebarSessions({
                 {title}
               </span>
             </span>
-            {/* Right slot: awaiting-input blue dot, else the time. Reserves room
-                for the two hover actions and fades out on hover so they take
-                over the same space without covering the title. */}
-            <span className="flex-shrink-0 pl-2 min-w-[3rem] flex items-center justify-end gap-1.5 transition-opacity group-hover/session:opacity-0">
+            {/* Right slot: participants and the awaiting-input dot. No relative
+                time here — recency lives on the session page and preview. */}
+            <span className="flex-shrink-0 pl-2 flex items-center justify-end gap-1.5 transition-opacity group-hover/session:opacity-0">
               <SessionRowAvatars people={people} />
-              {unread ? (
+              {unread && (
                 <span
                   className="h-2 w-2 rounded-full bg-sky-400"
                   aria-label="Awaiting input"
                   title="Awaiting input"
                 />
-              ) : (
-                <span className="text-[10px] text-muted-foreground">{time}</span>
               )}
             </span>
           </div>

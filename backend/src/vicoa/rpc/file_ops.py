@@ -361,3 +361,82 @@ def _unlink_quiet(path: str) -> None:
         os.unlink(path)
     except OSError:
         pass
+
+
+# ---------------------------------------------------------------------------
+# Directory browsing (new-session folder picker)
+# ---------------------------------------------------------------------------
+def _absolute_directory(path: str | None) -> Path:
+    """Resolve a user-typed directory: ``~``, empty-as-home, then realpath."""
+    raw = (path or "").strip()
+    expanded = os.path.expanduser(raw) if raw else os.path.expanduser("~")
+    return Path(os.path.realpath(expanded))
+
+
+def list_directories(path: str | None = None) -> dict[str, Any]:
+    """List subdirectories of any machine directory (not project-scoped).
+
+    The new-session picker needs to reach a folder the user has not opened
+    yet, so this deliberately skips the project jail and gitignore filtering
+    that :func:`list_files` applies. Only directories are returned.
+    """
+    target = _absolute_directory(path)
+    try:
+        scanner = os.scandir(target)
+    except FileNotFoundError:
+        return {"error": "path_not_found"}
+    except NotADirectoryError:
+        return {"error": "not_a_directory"}
+    except PermissionError:
+        return {"error": "permission_denied"}
+
+    entries: list[dict[str, Any]] = []
+    with scanner as it:
+        for entry in it:
+            try:
+                if not entry.is_dir():
+                    continue
+            except OSError:
+                continue
+            entries.append({"name": entry.name, "path": entry.path})
+    entries.sort(key=lambda row: row["name"].lower())
+
+    home = str(_absolute_directory("~"))
+    parent = str(target.parent) if target.parent != target else None
+    return {
+        "path": str(target),
+        "parent": parent,
+        "home": home,
+        "entries": entries,
+    }
+
+
+def create_directory(parent: str | None, name: str | None) -> dict[str, Any]:
+    """Create one new folder under ``parent`` (single level, no recursion)."""
+    if (
+        not isinstance(name, str)
+        or name in {"", ".", ".."}
+        or "/" in name
+        or (os.altsep is not None and os.altsep in name)
+        or "\x00" in name
+    ):
+        return {"error": "invalid_name"}
+
+    parent_path = _absolute_directory(parent)
+    if not parent_path.exists():
+        return {"error": "path_not_found"}
+    if not parent_path.is_dir():
+        return {"error": "not_a_directory"}
+
+    target = parent_path / name
+    try:
+        target.mkdir()
+    except FileExistsError:
+        return {"error": "exists"}
+    except FileNotFoundError:
+        return {"error": "path_not_found"}
+    except PermissionError:
+        return {"error": "permission_denied"}
+    except OSError:
+        return {"error": "create_failed"}
+    return {"path": str(target)}

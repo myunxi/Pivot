@@ -40,6 +40,7 @@ from ..db import (
     get_messages_after_id,
     get_latest_message_id,
     get_instance_messages,
+    get_instance_user_turns,
     get_instance_git_diff,
     get_instance_shares,
     add_instance_share,
@@ -255,6 +256,24 @@ def get_instance_messages_paginated(
         raise HTTPException(status_code=404, detail="Agent instance not found")
     # Return just the messages array
     return messages
+
+
+@router.get("/agent-instances/{instance_id}/turns")
+def get_instance_turns(
+    instance_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Every user turn in the session, oldest first — the web turn rail.
+
+    Distinct from the paginated transcript endpoint: the rail needs one entry
+    per user turn for the whole session, including turns older than the loaded
+    window. 404 when the caller cannot read the instance.
+    """
+    turns = get_instance_user_turns(db, instance_id, current_user.id)
+    if turns is None:
+        raise HTTPException(status_code=404, detail="Agent instance not found")
+    return {"turns": turns}
 
 
 @router.get(

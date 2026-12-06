@@ -1,6 +1,6 @@
 """Dispatch engine: quota gates, spawn/rename/send, cron ticks, ticket deletion."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -10,7 +10,7 @@ import pytest
 from pivot.client import SpawnResult
 from pivot.config import PivotConfig
 from pivot.engine import Engine
-from pivot.errors import PivotClientError
+from pivot.errors import PivotClientError, TicketStateError
 from pivot.model import TicketBody, TicketState
 from pivot.rules import parse_rules
 from pivot.store import PivotStore
@@ -61,14 +61,25 @@ class FakePivot:
         self.stop_error: Exception | None = None
         self.delete_error: Exception | None = None
         self.spawn_result = SpawnResult("inst-1", None, None)
+        self.instance_status: str | None = "ACTIVE"
+        self.instance_error: Exception | None = None
         self.spawns: list[dict[str, Any]] = []
         self.renames: list[tuple[str, str]] = []
         self.sent: list[tuple[str, str, bool]] = []
         self.stopped: list[str] = []
         self.deleted: list[str] = []
+        self.instance_calls: list[str] = []
 
     def active_session_count(self) -> int:
         return self.active_sessions
+
+    def get_instance(self, instance_id: str) -> dict[str, Any] | None:
+        self.instance_calls.append(instance_id)
+        if self.instance_error is not None:
+            raise self.instance_error
+        if self.instance_status is None:
+            return None
+        return {"agent_instance_id": instance_id, "status": self.instance_status}
 
     def spawn(
         self,
@@ -464,3 +475,302 @@ def test_cron_tick_ignores_manual_rules(env_factory) -> None:
     env = env_factory(manual_payload(Path("/tmp/project")))
 
     assert env.engine.run_cron_tick(datetime(2026, 11, 16, 9, 0, tzinfo=UTC)) == []
+
+
+# ---------------------------------------------------------------------------
+# Watcher / verification / human decisions
+# ---------------------------------------------------------------------------
+def _running_ticket(env) -> Any:
+    result = env.engine.dispatch(TicketBody(type="demo", subject="Task"))
+    assert result.ticket is not None
+    return env.store.require_ticket(result.ticket.id)
+
+
+def _project(tmp_path: Path) -> Path:
+    project = tmp_path / "project"
+    project.mkdir()
+    return project
+
+
+def _to_verifying(env, ticket) -> None:
+    assert (
+        env.store.transition_ticket(
+            ticket.id, from_states={"running"}, state=TicketState.VERIFYING
+        )
+        is not None
+    )
+
+
+def test_reconcile_completed_requires_verification(env_factory, tmp_path: Path) -> None:
+    env = env_factory(manual_payload(_project(tmp_path)))
+    ticket = _running_ticket(env)
+    env.pivot.instance_status = "COMPLETED"
+
+    results = env.engine.reconcile()
+
+    assert [(item.previous_state, item.state) for item in results] == [
+        ("running", "verifying")
+    ]
+    assert env.store.require_ticket(ticket.id).state == "verifying"
+    assert [entry.action for entry in env.store.list_audit(ticket.id)] == [
+        "ticket.agent_completed",
+        "ticket.dispatched",
+    ]
+
+
+def test_reconcile_awaiting_input_needs_human(env_factory, tmp_path: Path) -> None:
+    env = env_factory(manual_payload(_project(tmp_path)))
+    ticket = _running_ticket(env)
+    env.pivot.instance_status = "AWAITING_INPUT"
+
+    results = env.engine.reconcile()
+
+    assert [item.state for item in results] == ["needs_human"]
+    updated = env.store.require_ticket(ticket.id)
+    assert updated.state == "needs_human"
+    assert updated.needs_human_since is not None
+
+
+def test_reconcile_awaiting_input_with_result_verifies(
+    env_factory, tmp_path: Path
+) -> None:
+    project = _project(tmp_path)
+    env = env_factory(manual_payload(project))
+    env.pivot.spawn_result = SpawnResult("inst-1", str(project), None)
+    ticket = _running_ticket(env)
+    (project / "result.md").write_text("# 完成", encoding="utf-8")
+    env.pivot.instance_status = "AWAITING_INPUT"
+
+    results = env.engine.reconcile()
+
+    assert [item.state for item in results] == ["verifying"]
+    assert results[0].reason == "agent finished; result.md found"
+    assert env.pivot.stopped == ["inst-1"]
+    assert env.store.require_ticket(ticket.id).state == "verifying"
+
+
+def test_reconcile_failed_session_marks_ticket_failed(
+    env_factory, tmp_path: Path
+) -> None:
+    env = env_factory(manual_payload(_project(tmp_path)))
+    ticket = _running_ticket(env)
+    env.pivot.instance_status = "FAILED"
+
+    results = env.engine.reconcile()
+
+    assert [item.state for item in results] == ["failed"]
+    assert env.store.require_ticket(ticket.id).state == "failed"
+    assert env.store.list_audit(ticket.id)[0].detail == "agent session FAILED"
+
+
+def test_reconcile_missing_session_marks_failed(env_factory, tmp_path: Path) -> None:
+    env = env_factory(manual_payload(_project(tmp_path)))
+    _running_ticket(env)
+    env.pivot.instance_status = None
+
+    results = env.engine.reconcile()
+
+    assert [item.state for item in results] == ["failed"]
+    assert "no longer exists" in (results[0].reason or "")
+
+
+def test_reconcile_leaves_a_fresh_spawn_alone(env_factory, tmp_path: Path) -> None:
+    env = env_factory(manual_payload(_project(tmp_path)))
+    ticket = _running_ticket(env)
+    env.store.transition_ticket(
+        ticket.id,
+        from_states={"running"},
+        state=TicketState.SPAWNING,
+        agent_instance_id=None,
+    )
+
+    assert env.engine.reconcile() == []
+
+    stale = env.engine.reconcile(
+        now=datetime.now(timezone.utc) + timedelta(seconds=600)
+    )
+    assert [item.state for item in stale] == ["failed"]
+    assert "session id is missing" in (stale[0].reason or "")
+
+
+def test_reconcile_daemon_error_keeps_ticket_running(
+    env_factory, tmp_path: Path
+) -> None:
+    env = env_factory(manual_payload(_project(tmp_path)))
+    ticket = _running_ticket(env)
+    env.pivot.instance_error = PivotClientError("daemon down")
+
+    assert env.engine.reconcile() == []
+    assert env.store.require_ticket(ticket.id).state == "running"
+
+
+def test_reconcile_timeout_stops_and_fails(env_factory, tmp_path: Path) -> None:
+    payload = manual_payload(_project(tmp_path))
+    payload["rules"][0]["timeout"] = 60
+    env = env_factory(payload)
+    ticket = _running_ticket(env)
+
+    results = env.engine.reconcile(
+        now=datetime.now(timezone.utc) + timedelta(seconds=120)
+    )
+
+    assert [item.state for item in results] == ["failed"]
+    assert "timeout after 60s" in (results[0].reason or "")
+    assert env.pivot.stopped == ["inst-1"]
+    assert env.store.require_ticket(ticket.id).state == "failed"
+
+
+def test_verify_success_collects_result_and_reaches_review(
+    env_factory, tmp_path: Path
+) -> None:
+    project = _project(tmp_path)
+    env = env_factory(manual_payload(project))
+    env.pivot.spawn_result = SpawnResult("inst-1", str(project), None)
+    ticket = _running_ticket(env)
+    _to_verifying(env, ticket)
+    (project / "result.md").write_text("# 完成\n\n样本已生成。", encoding="utf-8")
+
+    outcome = env.engine.verify_ticket(ticket.id)
+
+    assert outcome is not None
+    assert outcome.passed is True
+    assert outcome.retried is False
+    assert outcome.state == "review"
+    saved = env.store.get_ticket_result(ticket.id)
+    assert saved is not None
+    assert saved.summary == "完成"
+    assert saved.result_md is not None and "样本已生成" in saved.result_md
+    assert env.store.require_ticket(ticket.id).state == "review"
+    assert "ticket.review_ready" in [
+        entry.action for entry in env.store.list_audit(ticket.id)
+    ]
+
+
+def test_verify_missing_result_md_goes_to_needs_human(
+    env_factory, tmp_path: Path
+) -> None:
+    project = _project(tmp_path)
+    env = env_factory(manual_payload(project))
+    env.pivot.spawn_result = SpawnResult("inst-1", str(project), None)
+    ticket = _running_ticket(env)
+    _to_verifying(env, ticket)
+
+    outcome = env.engine.verify_ticket(ticket.id)
+
+    assert outcome is not None
+    assert outcome.passed is False
+    assert outcome.state == "needs_human"
+    assert "result.md" in (outcome.detail or "")
+    updated = env.store.require_ticket(ticket.id)
+    assert updated.state == "needs_human"
+    assert updated.needs_human_since is not None
+
+
+def test_verify_failure_retries_in_same_worktree(env_factory, tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    payload = manual_payload(project)
+    payload["rules"][0].update({"acceptance": ["test -f marker"], "retry": 1})
+    env = env_factory(payload)
+    env.pivot.spawn_result = SpawnResult("inst-1", str(project), None)
+    ticket = _running_ticket(env)
+    _to_verifying(env, ticket)
+    (project / "result.md").write_text("# 完成", encoding="utf-8")
+
+    outcome = env.engine.verify_ticket(ticket.id)
+
+    assert outcome is not None
+    assert outcome.passed is False
+    assert outcome.retried is True
+    assert outcome.state == "running"
+    assert len(env.pivot.spawns) == 2
+    assert env.pivot.spawns[1]["directory"] == str(project)
+    assert env.pivot.spawns[1]["worktree"] is None
+    assert "验收命令未通过" in env.pivot.sent[1][1]
+    assert [run.attempt for run in env.store.list_runs(ticket.id)] == [1, 2]
+    runs = env.store.list_acceptance_runs(ticket.id)
+    assert len(runs) == 1
+    assert runs[0].exit_code == 1
+    assert runs[0].attempt == 1
+    assert env.store.require_ticket(ticket.id).state == "running"
+
+
+def test_verify_acceptance_success_reaches_review(
+    env_factory, tmp_path: Path
+) -> None:
+    project = _project(tmp_path)
+    payload = manual_payload(project)
+    payload["rules"][0]["acceptance"] = ["test -f marker"]
+    env = env_factory(payload)
+    env.pivot.spawn_result = SpawnResult("inst-1", str(project), None)
+    ticket = _running_ticket(env)
+    _to_verifying(env, ticket)
+    (project / "result.md").write_text("# 完成", encoding="utf-8")
+    (project / "marker").write_text("ok", encoding="utf-8")
+
+    outcome = env.engine.verify_ticket(ticket.id)
+
+    assert outcome is not None and outcome.passed is True
+    assert env.store.require_ticket(ticket.id).state == "review"
+    runs = env.store.list_acceptance_runs(ticket.id)
+    assert len(runs) == 1
+    assert runs[0].exit_code == 0
+    assert runs[0].log_path is not None
+
+
+def test_accept_moves_review_to_done(env_factory, tmp_path: Path) -> None:
+    env = env_factory(manual_payload(_project(tmp_path)))
+    ticket = _running_ticket(env)
+    env.store.transition_ticket(
+        ticket.id, from_states={"running"}, state=TicketState.REVIEW
+    )
+
+    updated = env.engine.accept(ticket.id)
+
+    assert updated.state == "done"
+    assert env.store.list_audit(ticket.id)[0].action == "ticket.accepted"
+
+
+def test_accept_requires_review(env_factory, tmp_path: Path) -> None:
+    env = env_factory(manual_payload(_project(tmp_path)))
+    ticket = _running_ticket(env)
+
+    with pytest.raises(TicketStateError, match="expected review"):
+        env.engine.accept(ticket.id)
+
+
+def test_reject_respawns_with_feedback(env_factory, tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    env = env_factory(manual_payload(project))
+    env.pivot.spawn_result = SpawnResult("inst-1", str(project), None)
+    ticket = _running_ticket(env)
+    env.store.transition_ticket(
+        ticket.id, from_states={"running"}, state=TicketState.REVIEW
+    )
+
+    updated = env.engine.reject(ticket.id, "  样本字段缺失，请补齐  ")
+
+    assert updated.state == "running"
+    assert updated.agent_instance_id == "inst-1"
+    assert len(env.pivot.spawns) == 2
+    assert env.pivot.spawns[1]["directory"] == str(project)
+    assert "样本字段缺失" in env.pivot.sent[1][1]
+    audited = [entry.action for entry in env.store.list_audit(ticket.id)]
+    assert "ticket.rejected" in audited
+    assert "ticket.retried" in audited
+
+
+def test_reject_requires_feedback_and_review(env_factory, tmp_path: Path) -> None:
+    env = env_factory(manual_payload(_project(tmp_path)))
+    ticket = _running_ticket(env)
+    env.store.transition_ticket(
+        ticket.id, from_states={"running"}, state=TicketState.REVIEW
+    )
+
+    with pytest.raises(ValueError, match="feedback"):
+        env.engine.reject(ticket.id, "   ")
+
+    env.store.transition_ticket(
+        ticket.id, from_states={"review"}, state=TicketState.RUNNING
+    )
+    with pytest.raises(TicketStateError, match="expected review"):
+        env.engine.reject(ticket.id, "fix it")

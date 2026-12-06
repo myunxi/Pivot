@@ -494,6 +494,23 @@ class LocalStore:
             rows = self._conn.execute(sql, params).fetchall()
         return [self._message_from_row(row) for row in reversed(rows)]
 
+    def list_user_turns(self, instance_id: str) -> list[StoredMessage]:
+        """Every USER message on the instance, oldest first.
+
+        The web turn rail needs one entry per user turn for the WHOLE session,
+        including turns outside the loaded message page — the session-store
+        cursor only holds a window. Matches the cloud query
+        (``get_instance_user_turns``) so Direct and hosted mode behave alike.
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM messages "
+                "WHERE agent_instance_id = ? AND upper(sender_type) = 'USER' "
+                "ORDER BY created_at ASC, seq ASC",
+                (instance_id,),
+            ).fetchall()
+        return [self._message_from_row(row) for row in rows]
+
     def update_instance_status(self, instance_id: str, status: str) -> StoredInstance:
         """Mirror ``PUT /api/v1/agent-instances/{id}/status`` semantics."""
         if status not in AGENT_STATUS_VALUES:
@@ -537,8 +554,14 @@ class LocalStore:
         *,
         name: str | None = None,
         session_config_merge: dict | None = None,
+        pinned: bool | None = None,
     ) -> StoredInstance:
-        """Mirror ``PATCH /api/v1/agent-instances/{id}`` (name + config merge)."""
+        """Mirror ``PATCH /api/v1/agent-instances/{id}`` (name + config merge).
+
+        ``pinned`` has the cloud's semantics: pin writes ``pinned_at`` once and
+        keeps the original timestamp on a repeat pin; unpin clears it; ``None``
+        leaves it untouched.
+        """
         with self._lock:
             row = self._get_instance_row(instance_id)
             if row is None or row["status"] == "DELETED":
@@ -546,6 +569,10 @@ class LocalStore:
             fields: dict[str, Any] = {}
             if name is not None:
                 fields["name"] = name
+            if pinned is True:
+                fields["pinned_at"] = row["pinned_at"] or utc_now_iso()
+            elif pinned is False:
+                fields["pinned_at"] = None
             if session_config_merge is not None:
                 merged = _load_json(row["session_config"]) or {}
                 merged.update(session_config_merge)

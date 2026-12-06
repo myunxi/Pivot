@@ -70,7 +70,7 @@ export function resolveAgentType(agentTypeName?: string): UiAgentType {
   return 'claude';
 }
 
-export const MessageItem = memo(function MessageItem({ message, onOptionClick, onAskUserQuestionSubmit, onAskUserQuestionCancel, onFork, forkBusy = false, turnCopyText, agentTypeName, projectPath, compact = false, byline = null }: {
+export const MessageItem = memo(function MessageItem({ message, onOptionClick, onAskUserQuestionSubmit, onAskUserQuestionCancel, onFork, forkBusy = false, turnCopyText, agentTypeName, projectPath, compact = false, byline = null, suppressConclusionHeading = false, askUserQuestionAnswered = false }: {
   message: MessageResponse;
   onOptionClick?: (option: string) => void;
   onAskUserQuestionSubmit?: (payload: AskUserQuestionSubmitPayload) => void;
@@ -97,6 +97,10 @@ export const MessageItem = memo(function MessageItem({ message, onOptionClick, o
   // person in a session more than one person writes in (collaboration §8.2).
   // Null everywhere else, so a solo session renders exactly as it always has.
   byline?: PrincipalResponse | null;
+  /** An earlier conclusion in this turn: keep `**结论：**` as body text. */
+  suppressConclusionHeading?: boolean;
+  /** A user reply already follows this AskUserQuestion panel. */
+  askUserQuestionAnswered?: boolean;
 }) {
   // More robust user detection - check for various possible user sender types
   const isUser = message.sender_type === 'user' ||
@@ -211,7 +215,11 @@ export const MessageItem = memo(function MessageItem({ message, onOptionClick, o
                   <StandaloneToolUse content={userVisibleContent} agentType={agentType} projectPath={projectPath} />
                 ) : (
                   <div className="markdown-content">
-                    <MessageMarkdown agentType={agentType} highlightQuery={findHit ? findQuery : undefined}>
+                    <MessageMarkdown
+                      agentType={agentType}
+                      highlightQuery={findHit ? findQuery : undefined}
+                      promoteConclusionHeading={!suppressConclusionHeading}
+                    >
                       {userVisibleContent}
                     </MessageMarkdown>
                   </div>
@@ -223,6 +231,7 @@ export const MessageItem = memo(function MessageItem({ message, onOptionClick, o
                   message={message}
                   onSubmit={onAskUserQuestionSubmit}
                   onCancel={onAskUserQuestionCancel}
+                  answered={askUserQuestionAnswered}
                 />
               )}
 

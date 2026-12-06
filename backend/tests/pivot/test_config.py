@@ -19,6 +19,7 @@ def test_defaults(tmp_path: Path) -> None:
     assert cfg.serve_host == "127.0.0.1"
     assert cfg.serve_port == 8787
     assert cfg.concurrency_limit == 4
+    assert cfg.watch_interval == 5.0
 
 
 def test_env_overrides(tmp_path: Path) -> None:
@@ -32,6 +33,7 @@ def test_env_overrides(tmp_path: Path) -> None:
             "PIVOT_SERVE_HOST": "127.0.0.2",
             "PIVOT_SERVE_PORT": "9000",
             "PIVOT_CONCURRENCY_LIMIT": "7",
+            "PIVOT_WATCH_INTERVAL": "1.5",
         },
         home=tmp_path,
     )
@@ -44,6 +46,7 @@ def test_env_overrides(tmp_path: Path) -> None:
     assert cfg.serve_host == "127.0.0.2"
     assert cfg.serve_port == 9000
     assert cfg.concurrency_limit == 7
+    assert cfg.watch_interval == 1.5
 
 
 def test_data_dir_drives_default_paths(tmp_path: Path) -> None:
@@ -72,6 +75,8 @@ def test_env_paths_expand_user(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) 
         ({"PIVOT_CONCURRENCY_LIMIT": "0"}, "PIVOT_CONCURRENCY_LIMIT"),
         ({"PIVOT_DAEMON_URL": "127.0.0.1:8765"}, "PIVOT_DAEMON_URL"),
         ({"PIVOT_DATA_DIR": ""}, "PIVOT_DATA_DIR"),
+        ({"PIVOT_WATCH_INTERVAL": "soon"}, "PIVOT_WATCH_INTERVAL"),
+        ({"PIVOT_WATCH_INTERVAL": "0"}, "PIVOT_WATCH_INTERVAL"),
     ],
 )
 def test_invalid_env(env: dict[str, str], needle: str, tmp_path: Path) -> None:

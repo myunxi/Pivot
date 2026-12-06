@@ -44,6 +44,8 @@ RULE_FIELDS = frozenset(
         "retry",
         "permission_mode",
         "model",
+        "acceptance",
+        "human_review",
     }
 )
 WHEN_FIELDS = frozenset({"source", "types", "cron", "timezone"})
@@ -52,6 +54,8 @@ WORKTREES = frozenset({"new", "none"})
 PERMISSION_MODES = frozenset(
     {"default", "auto", "acceptEdits", "plan", "bypassPermissions"}
 )
+MAX_REVIEW_ITEMS = 20
+MAX_REVIEW_ITEM_CHARS = 1000
 
 
 def load_rules(path: Path) -> RulesFile:
@@ -145,6 +149,8 @@ def _parse_rule(raw: object, agents: Mapping[str, AgentConfig], index: int) -> R
     retry = _parse_retry(raw.get("retry", 0), label)
     permission_mode = _parse_permission_mode(raw, agents, target, label)
     model = _parse_model(raw.get("model"), label)
+    acceptance = _parse_string_list(raw.get("acceptance"), "acceptance", label)
+    human_review = _parse_string_list(raw.get("human_review"), "human_review", label)
     if permission_mode is None and read_only and agents[target].type == "claude":
         permission_mode = "auto"
 
@@ -164,6 +170,8 @@ def _parse_rule(raw: object, agents: Mapping[str, AgentConfig], index: int) -> R
         retry=retry,
         permission_mode=permission_mode,
         model=model,
+        acceptance=acceptance,
+        human_review=human_review,
     )
 
 
@@ -258,6 +266,31 @@ def _parse_model(raw: object, label: str) -> str | None:
     if not isinstance(raw, str) or raw.strip() == "":
         raise RulesError(f"{label}: model must be a non-empty string")
     return raw.strip()
+
+
+def _parse_string_list(raw: object, field: str, label: str) -> tuple[str, ...]:
+    """Parse an optional list of short, non-empty strings (acceptance/checklist)."""
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise RulesError(f"{label}: {field} must be a list of strings")
+    if len(raw) > MAX_REVIEW_ITEMS:
+        raise RulesError(
+            f"{label}: {field} has {len(raw)} items, limit is {MAX_REVIEW_ITEMS}"
+        )
+    items: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or item.strip() == "":
+            raise RulesError(f"{label}: {field} must be a list of non-empty strings")
+        value = item.strip()
+        if len(value) > MAX_REVIEW_ITEM_CHARS:
+            raise RulesError(
+                f"{label}: {field} item exceeds {MAX_REVIEW_ITEM_CHARS} characters"
+            )
+        if value in items:
+            raise RulesError(f"{label}: duplicate {field} item: {value}")
+        items.append(value)
+    return tuple(items)
 
 
 def _parse_when(raw: object, label: str) -> RuleWhen:

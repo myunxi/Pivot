@@ -525,6 +525,7 @@ def create_local_app(
             "home_dir": inst.home_dir,
             "machine_id": inst.machine_id,
             "session_config": inst.session_config,
+            "pinned_at": inst.pinned_at,
         }
 
     def _from_metadata(inst: StoredInstance, key: str) -> str | None:
@@ -692,6 +693,20 @@ def create_local_app(
             "home_dir": inst.home_dir,
             "machine_id": inst.machine_id,
             "worktree_name": _from_metadata(inst, "worktree_name"),
+        }
+
+    @app.get("/api/v1/agent-instances/{instance_id}/turns")
+    def get_instance_turns(request: Request, instance_id: str) -> dict:
+        """Every user turn in the session, oldest first (the turn rail)."""
+        require_nonce(request)
+        inst = store.get_instance(instance_id)
+        if inst is None or inst.status == "DELETED":
+            raise HTTPException(status_code=404, detail="Agent instance not found")
+        return {
+            "turns": [
+                _message_response(msg, renderer=True)
+                for msg in store.list_user_turns(instance_id)
+            ]
         }
 
     @app.post("/api/v1/agent-instances/{instance_id}/messages")
@@ -962,6 +977,7 @@ def create_local_app(
     def patch_agent_instance(request: Request, instance_id: str, body: dict) -> dict:
         require_nonce(request)
         session_config = body.get("session_config")
+        pinned = body.get("pinned")
         try:
             inst = store.patch_instance(
                 instance_id,
@@ -969,6 +985,7 @@ def create_local_app(
                 session_config_merge=session_config
                 if isinstance(session_config, dict)
                 else None,
+                pinned=pinned if isinstance(pinned, bool) else None,
             )
         except InstanceNotFoundError as exc:
             raise HTTPException(

@@ -3,7 +3,12 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { describe, expect, test } from 'vitest';
-import { delimitBareUrls, extractMessageOptions, formatDiffLines } from '@/components/ui/message-markdown-utils';
+import {
+  delimitBareUrls,
+  extractMessageOptions,
+  formatDiffLines,
+  isConclusionLabel,
+} from '@/components/ui/message-markdown-utils';
 
 test('merges verbose diff while preserving context lines', () => {
   const input = [
@@ -180,4 +185,12 @@ describe('delimitBareUrls', () => {
       `<p>PR 已开:${link}(rebase 到最新 main,5 个文件,lint/tsc/vitest 都过)。</p>`,
     );
   });
+});
+
+test("recognizes only the bare conclusion label", () => {
+  expect(isConclusionLabel("结论")).toBe(true);
+  expect(isConclusionLabel(" 结论： ")).toBe(true);
+  expect(isConclusionLabel("结论:")).toBe(true);
+  expect(isConclusionLabel("结论不一致")).toBe(false);
+  expect(isConclusionLabel("")).toBe(false);
 });

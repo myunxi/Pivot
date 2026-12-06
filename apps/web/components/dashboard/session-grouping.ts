@@ -1,4 +1,5 @@
 import type { AgentInstanceResponse, ProjectResponse } from '@/lib/backend-api';
+import { sessionOrderTime } from '@/lib/session-order';
 import { isManagedWorktreePath } from '@/lib/worktree-selection';
 
 /**
@@ -364,11 +365,19 @@ export function groupSessions(
   agentFilter: string = 'all',
   projectOrder: string[] = [],
   projectsById?: Map<string, ProjectResponse>,
+  orderAt?: ReadonlyMap<string, number>,
 ): SessionGroup[] {
+  // The frozen order map pins rows where they were first seen; a WS message
+  // updates the row's preview without moving it. Closed sessions sink within
+  // every group, so an archived row never outranks live work.
+  const orderTime = (instance: AgentInstanceResponse) =>
+    orderAt?.get(instance.id) ?? sessionOrderTime(instance);
+  const statusRank = (instance: AgentInstanceResponse) =>
+    CLOSED_STATUSES.has(instance.status) ? 1 : 0;
   const sortedInstances = [...instances].sort((a, b) => {
-    const aTime = new Date(a.latest_message_at || a.started_at).getTime();
-    const bTime = new Date(b.latest_message_at || b.started_at).getTime();
-    return bTime - aTime;
+    const rank = statusRank(a) - statusRank(b);
+    if (rank !== 0) return rank;
+    return orderTime(b) - orderTime(a);
   });
 
   const pinnedInstances = sortedInstances.filter((i) => i.pinned_at);
@@ -435,8 +444,7 @@ export function groupSessions(
     const startOfYesterday = startOfToday - 86400000;
     const startOf7Days = startOfToday - 6 * 86400000;
     const startOf30Days = startOfToday - 29 * 86400000;
-    const getInstanceTime = (i: AgentInstanceResponse) =>
-      new Date(i.latest_message_at || i.started_at).getTime();
+    const getInstanceTime = orderTime;
     groups = [
       { key: 'TODAY',     label: 'Today',        instances: visibleInstances.filter((i) => getInstanceTime(i) >= startOfToday) },
       { key: 'YESTERDAY', label: 'Yesterday',    instances: visibleInstances.filter((i) => getInstanceTime(i) >= startOfYesterday && getInstanceTime(i) < startOfToday) },

@@ -554,6 +554,60 @@ class TestAgentEndpoints:
         assert data["messages"][2]["content"] == "Great work!"
         assert data["messages"][2]["sender_type"] == "USER"
 
+    def test_get_instance_turns_returns_user_messages_in_order(
+        self, authenticated_client, test_db, test_agent_instance
+    ):
+        """The turn rail gets every user message, oldest first, no agent rows."""
+        from shared.database import Message, SenderType
+
+        base = datetime.now(timezone.utc)
+        rows = [
+            Message(
+                id=uuid4(),
+                agent_instance_id=test_agent_instance.id,
+                sender_type=SenderType.USER,
+                content="first",
+                requires_user_input=False,
+                created_at=base,
+            ),
+            Message(
+                id=uuid4(),
+                agent_instance_id=test_agent_instance.id,
+                sender_type=SenderType.AGENT,
+                content="reply",
+                requires_user_input=False,
+                created_at=base + timedelta(seconds=1),
+            ),
+            Message(
+                id=uuid4(),
+                agent_instance_id=test_agent_instance.id,
+                sender_type=SenderType.USER,
+                content="second",
+                requires_user_input=False,
+                created_at=base + timedelta(seconds=2),
+            ),
+        ]
+        test_db.add_all(rows)
+        test_db.commit()
+
+        response = authenticated_client.get(
+            f"/api/v1/agent-instances/{test_agent_instance.id}/turns"
+        )
+
+        assert response.status_code == 200
+        turns = response.json()["turns"]
+        assert [turn["content"] for turn in turns] == ["first", "second"]
+        assert all(turn["sender_type"] == "USER" for turn in turns)
+
+    def test_get_instance_turns_unknown_instance_is_404(
+        self, authenticated_client
+    ):
+        response = authenticated_client.get(
+            f"/api/v1/agent-instances/{uuid4()}/turns"
+        )
+
+        assert response.status_code == 404
+
     def test_get_instance_detail_not_found(self, authenticated_client):
         """Test getting non-existent instance detail."""
         fake_id = uuid4()

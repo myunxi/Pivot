@@ -45,3 +45,7 @@ class TicketNotFoundError(StoreError):
 
 class RunNotFoundError(StoreError):
     """No run exists with the requested id."""
+
+
+class TicketStateError(PivotError):
+    """The ticket is not in a state that allows the requested action."""

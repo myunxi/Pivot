@@ -1719,6 +1719,36 @@ def get_instance_messages(
     return [_message_to_response(msg, include_email=include_email) for msg in messages]
 
 
+def get_instance_user_turns(
+    db: Session,
+    instance_id: UUID,
+    user_id: UUID,
+) -> list[MessageResponse] | None:
+    """Every USER message in the session, oldest first (the web turn rail).
+
+    The transcript endpoint pages; the rail needs all user turns for the whole
+    session, including ones outside the loaded window. Returns ``None`` when the
+    caller cannot read the instance, mirroring ``get_instance_messages``.
+    """
+    instance, access = _require_instance_access(
+        db, instance_id, user_id, InstanceAccessLevel.READ
+    )
+    if not instance or not access:
+        return None
+    include_email = instance.user_id == user_id
+    turns = (
+        db.query(Message)
+        .options(joinedload(Message.sender_user))
+        .filter(
+            Message.agent_instance_id == instance_id,
+            Message.sender_type == SenderType.USER,
+        )
+        .order_by(Message.created_at.asc(), Message.id.asc())
+        .all()
+    )
+    return [_message_to_response(turn, include_email=include_email) for turn in turns]
+
+
 CATCHUP_MAX_MESSAGES = 500
 
 

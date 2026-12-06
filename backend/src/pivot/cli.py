@@ -35,6 +35,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     serve.add_argument(
         "--no-pump", action="store_true", help="do not run the in-process cron pump"
     )
+    serve.add_argument(
+        "--no-watch",
+        action="store_true",
+        help="do not poll sessions or run acceptance in-process",
+    )
+    serve.add_argument(
+        "--watch-interval",
+        type=float,
+        default=None,
+        help="seconds between session polls (default: PIVOT_WATCH_INTERVAL or 5)",
+    )
 
     commands.add_parser("cron", help="run one cron tick and exit")
 
@@ -95,10 +106,12 @@ def _serve(config: PivotConfig, engine: Engine, args: argparse.Namespace) -> int
 
     host = args.host or config.serve_host
     port = args.port or config.serve_port
+    watch_interval = args.watch_interval or config.watch_interval
     app = create_serve_app(
         config,
         engine,
         pump_interval=None if args.no_pump else CRON_PUMP_INTERVAL,
+        watch_interval=None if args.no_watch else watch_interval,
     )
     print(
         f"pivot serve: http://{host}:{port} "

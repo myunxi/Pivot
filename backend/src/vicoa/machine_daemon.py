@@ -30,6 +30,7 @@ from vicoa.terminal.rpc import PTY_ORDERED_METHODS, PTY_RPC_METHODS, handle_pty_
 from vicoa.terminal.service import TerminalService
 from requests.exceptions import RequestException, Timeout
 
+from protocol.output_style import OUTPUT_STYLE
 from protocol.system_prompt import SYSTEM_PROMPT_CAPABILITY
 from protocol.agent_catalog import (
     PERMISSION_MODES,
@@ -919,6 +920,12 @@ class MachineDaemon:
         clients keep using that name for Claude and simply don't ask about
         the others, rather than paying the router's `no_handler` grace window.
 
+        `directory-browse` tells the client the `list-directories` /
+        `create-directory` RPCs are routable here, so the new-session folder
+        picker can browse outside any project. An old daemon omits it and the
+        picker stays on the path input / project list rather than paying the
+        router's `no_handler` grace window on every open.
+
         `system-prompt` tells the client this daemon forwards the spawn-metadata
         `system_prompt` to the agent, so an agent profile carrying custom
         instructions can be offered for this machine. This one matters more than
@@ -941,6 +948,7 @@ class MachineDaemon:
             "skill-manage",
             "open-in",
             "provider-usage",
+            "directory-browse",
             SYSTEM_PROMPT_CAPABILITY,
         ]
 
@@ -1748,18 +1756,27 @@ class MachineDaemon:
         return None
 
     def _extract_system_prompt(self, metadata: dict[str, Any] | None) -> str | None:
-        """Custom instructions from an agent profile (collaboration P1).
+        """Custom instructions from an agent profile plus the output contract.
 
         Agent-agnostic on purpose: every wrapper takes the same flag and picks its
         own delivery channel (``protocol.system_prompt``), so nothing here needs to
         know which agent is being spawned.
+
+        The Markdown contract ships with every daemon-spawned session. A prompt
+        that already carries it (a profile written after the contract existed)
+        is returned untouched so the instructions are not duplicated.
         """
-        if not metadata:
-            return None
-        value = metadata.get("system_prompt")
-        if isinstance(value, str) and value.strip():
+        style = OUTPUT_STYLE.strip()
+        value: str | None = None
+        if metadata:
+            candidate = metadata.get("system_prompt")
+            if isinstance(candidate, str) and candidate.strip():
+                value = candidate
+        if value is None:
+            return style
+        if style in value:
             return value
-        return None
+        return f"{value}\n\n{style}"
 
     def _extract_generic_model(self, metadata: dict[str, Any] | None) -> str | None:
         """Model id passthrough for the generic ACP agents.
@@ -2297,6 +2314,14 @@ class MachineDaemon:
             from vicoa.rpc import file_ops
 
             return file_ops.list_files(**(frame.get("params") or {}))
+        if method == "list-directories":
+            from vicoa.rpc import file_ops
+
+            return file_ops.list_directories(**(frame.get("params") or {}))
+        if method == "create-directory":
+            from vicoa.rpc import file_ops
+
+            return file_ops.create_directory(**(frame.get("params") or {}))
         if method == "read-file":
             from vicoa.rpc import file_ops
 
@@ -2509,6 +2534,8 @@ class MachineDaemon:
         return [
             "spawn-session",
             "list-files",
+            "list-directories",
+            "create-directory",
             "read-file",
             "read-file-range",
             "stat-file",

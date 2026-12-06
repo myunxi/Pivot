@@ -27,6 +27,8 @@ class TicketState(str, Enum):
     QUEUED = "queued"
     SPAWNING = "spawning"
     RUNNING = "running"
+    VERIFYING = "verifying"
+    REVIEW = "review"
     DONE = "done"
     NEEDS_HUMAN = "needs_human"
     FAILED = "failed"
@@ -38,7 +40,16 @@ ACTIVE_TICKET_STATES = frozenset(
     {
         TicketState.SPAWNING.value,
         TicketState.RUNNING.value,
+        TicketState.VERIFYING.value,
         TicketState.NEEDS_HUMAN.value,
+    }
+)
+
+# The watcher only polls tickets whose agent session may still be alive.
+WATCHED_TICKET_STATES = frozenset(
+    {
+        TicketState.SPAWNING.value,
+        TicketState.RUNNING.value,
     }
 )
 
@@ -112,6 +123,8 @@ class Rule:
     retry: int
     permission_mode: str | None
     model: str | None
+    acceptance: tuple[str, ...] = ()
+    human_review: tuple[str, ...] = ()
 
     def matches(self, source: str, event_type: str) -> bool:
         if self.when.is_cron or self.when.source != source:
@@ -158,6 +171,8 @@ class RulesFile:
             "prompt": rule.prompt,
             "parallel": rule.parallel,
             "retry": rule.retry,
+            "acceptance": list(rule.acceptance),
+            "human_review": list(rule.human_review),
         }
         if rule.group is not None:
             payload["group"] = rule.group
@@ -211,6 +226,33 @@ class StoredRun:
     attempt: int
     status: str
     error: str | None
+    started_at: str
+    finished_at: str | None
+
+
+@dataclass(frozen=True)
+class StoredTicketResult:
+    """Everything the verifier collected for one ticket, copied out of the worktree."""
+
+    ticket_id: str
+    summary: str | None
+    result_md: str | None
+    result_json: str | None
+    diff: str | None
+    human_review: tuple[str, ...]
+    collected_at: str
+
+
+@dataclass(frozen=True)
+class StoredAcceptanceRun:
+    id: str
+    ticket_id: str
+    attempt: int
+    command: str
+    exit_code: int | None
+    duration_ms: int | None
+    output: str | None
+    log_path: str | None
     started_at: str
     finished_at: str | None
 

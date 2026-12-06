@@ -1,3 +1,10 @@
+const CONCLUSION_LABEL_REGEX = /^结论[：:]?$/;
+
+/** The bare `结论` / `结论：` label, not prose that begins with the word. */
+export function isConclusionLabel(text: string): boolean {
+  return CONCLUSION_LABEL_REGEX.test(text.trim());
+}
+
 export type DiffLine = { content: string; type: 'add' | 'remove' | 'context' | 'ellipsis' };
 export type ParsedMessageOptions = { content: string; options: string[] };
 

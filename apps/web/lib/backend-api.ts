@@ -1751,6 +1751,14 @@ class BackendAPI {
     return this.request(endpoint);
   }
 
+  /** Every user turn in the session, oldest first (the turn rail). */
+  async getInstanceTurns(instanceId: string): Promise<MessageResponse[]> {
+    const body = await this.request<{ turns?: MessageResponse[] }>(
+      `/api/v1/agent-instances/${instanceId}/turns`,
+    );
+    return body.turns ?? [];
+  }
+
   async createUserMessage(instanceId: string, data: UserMessageRequest): Promise<MessageResponse> {
     return this.request<MessageResponse>(`/api/v1/agent-instances/${instanceId}/messages`, {
       method: 'POST',

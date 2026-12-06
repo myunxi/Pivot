@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { shouldShowStopButton, type StopButtonInput } from './chat-composer';
+import {
+  composerSubmitBlocked,
+  shouldLockComposerInput,
+  shouldShowStopButton,
+  type StopButtonInput,
+} from './chat-composer';
 
 function input(overrides: Partial<StopButtonInput> = {}): StopButtonInput {
   return {
@@ -38,5 +43,29 @@ describe('shouldShowStopButton', () => {
     const stale = input({ agentActive: true });
     expect(shouldShowStopButton(stale)).toBe(true);
     expect(shouldShowStopButton({ ...stale, hasComposerContent: true })).toBe(false);
+  });
+});
+
+describe('shouldLockComposerInput', () => {
+  it('locks a closed session', () => {
+    expect(shouldLockComposerInput({ disabled: true, canSendMessage: true })).toBe(true);
+  });
+
+  it('locks when the session cannot accept a message', () => {
+    expect(shouldLockComposerInput({ disabled: false, canSendMessage: false })).toBe(true);
+  });
+
+  it('stays editable while sending is permitted', () => {
+    expect(shouldLockComposerInput({ disabled: false, canSendMessage: true })).toBe(false);
+  });
+});
+
+describe('composerSubmitBlocked', () => {
+  it('blocks Enter while a POST is in flight', () => {
+    expect(composerSubmitBlocked(true)).toBe(true);
+  });
+
+  it('allows submission when idle', () => {
+    expect(composerSubmitBlocked(false)).toBe(false);
   });
 });

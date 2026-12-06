@@ -3,7 +3,24 @@ import ReactMarkdown, { type Components, type Options as ReactMarkdownOptions } 
 import rehypeHighlight from 'rehype-highlight';
 import remarkGfm from 'remark-gfm';
 import 'highlight.js/styles/atom-one-dark.css';
-import { delimitBareUrls, diffLineBackgroundClass, formatDiffLines, formatTaskNotifications, normalizeCommandOutput } from '@/components/ui/message-markdown-utils';
+import {
+  Info,
+  Lightbulb,
+  CircleAlert,
+  TriangleAlert,
+  OctagonAlert,
+} from 'lucide-react';
+import {
+  delimitBareUrls,
+  diffLineBackgroundClass,
+  formatDiffLines,
+  formatTaskNotifications,
+  isConclusionLabel,
+  normalizeCommandOutput,
+} from '@/components/ui/message-markdown-utils';
+import { MermaidBlock } from '@/components/ui/mermaid-block';
+import { calloutTypeFromClassName, markdownCallouts, type CalloutType } from '@/lib/markdown-callouts';
+import { mermaidSource } from '@/lib/mermaid';
 import { makeFindHighlightPlugin } from '@/lib/find-highlight';
 import { messageUrlTransform, parseMessageLink } from '@/lib/message-links';
 import { isTextSelectionClick } from '@/lib/text-selection';
@@ -20,6 +37,11 @@ interface MessageMarkdownProps {
   agentType?: MessageAgentType;
   /** When set, matches of this term are wrapped in `<mark class="find-hit">`. */
   highlightQuery?: string;
+  /**
+   * Render a leading `**结论：**` as a heading. Older conclusions in the same
+   * turn are suppressed by passing `false`.
+   */
+  promoteConclusionHeading?: boolean;
 }
 
 // Chat-message code is the one place that stays monospace after the app-wide
@@ -237,8 +259,74 @@ const isEntirelyBoldTaskItem = (node: any): boolean => {
 // through the message.
 interface MessageRenderContextValue {
   agentType?: MessageAgentType;
+  promoteConclusionHeading: boolean;
 }
-const MessageRenderContext = createContext<MessageRenderContextValue>({});
+const MessageRenderContext = createContext<MessageRenderContextValue>({
+  promoteConclusionHeading: true,
+});
+
+const CONCLUSION_HEADING_CLASS =
+  '[&>strong:first-child]:text-[1.08rem] [&>strong:first-child]:font-semibold [&>strong:first-child]:leading-snug [&>strong:first-child]:tracking-tight [&>strong:first-child]:text-emerald-600 dark:[&>strong:first-child]:text-emerald-400';
+
+function hastPlainText(node: any): string {
+  if (!node) return '';
+  if (node.type === 'text') return String(node.value ?? '');
+  return (node.children ?? []).map(hastPlainText).join('');
+}
+
+/** First non-whitespace child is a `<strong>` holding exactly `结论`/`结论：`. */
+function isConclusionParagraph(node: any): boolean {
+  const children = (node?.children ?? []).filter(
+    (child: any) =>
+      !(child?.type === 'text' && String(child?.value ?? '').trim() === ''),
+  );
+  const first = children[0];
+  return (
+    first?.type === 'element' &&
+    first.tagName === 'strong' &&
+    isConclusionLabel(hastPlainText(first))
+  );
+}
+
+interface CalloutConfig {
+  label: string;
+  icon: typeof Info;
+  container: string;
+  title: string;
+}
+
+const CALLOUT_CONFIG: Record<CalloutType, CalloutConfig> = {
+  note: {
+    label: '说明',
+    icon: Info,
+    container: 'border-blue-500 bg-blue-50 dark:bg-blue-950/40',
+    title: 'text-blue-900 dark:text-blue-100',
+  },
+  tip: {
+    label: '提示',
+    icon: Lightbulb,
+    container: 'border-emerald-500 bg-emerald-50 dark:bg-emerald-950/40',
+    title: 'text-emerald-900 dark:text-emerald-100',
+  },
+  important: {
+    label: '重要',
+    icon: CircleAlert,
+    container: 'border-violet-500 bg-violet-50 dark:bg-violet-950/40',
+    title: 'text-violet-900 dark:text-violet-100',
+  },
+  warning: {
+    label: '风险',
+    icon: TriangleAlert,
+    container: 'border-amber-500 bg-amber-50 dark:bg-amber-950/40',
+    title: 'text-amber-900 dark:text-amber-100',
+  },
+  caution: {
+    label: '谨慎',
+    icon: OctagonAlert,
+    container: 'border-rose-500 bg-rose-50 dark:bg-rose-950/40',
+    title: 'text-rose-900 dark:text-rose-100',
+  },
+};
 
 const MARKDOWN_COMPONENTS: Components = {
   h1: ({ children }) => (
@@ -256,8 +344,17 @@ const MARKDOWN_COMPONENTS: Components = {
       {children}
     </h3>
   ),
-  p: ({ children }) => {
-    return <p className="text-sm leading-relaxed mb-3 last:mb-0 text-message-text whitespace-pre-wrap">{children}</p>;
+  p: ({ children, node }) => {
+    const { promoteConclusionHeading } = useContext(MessageRenderContext);
+    const heading =
+      promoteConclusionHeading && isConclusionParagraph(node) ? ` ${CONCLUSION_HEADING_CLASS}` : '';
+    return (
+      <p
+        className={`text-sm leading-relaxed mb-3 last:mb-0 text-message-text whitespace-pre-wrap${heading}`}
+      >
+        {children}
+      </p>
+    );
   },
   strong: ({ children }) => <strong className="font-medium text-foreground text-sm leading-relaxed">{children}</strong>,
   em: ({ children }) => <em className="italic text-message-text text-sm leading-relaxed">{children}</em>,
@@ -299,7 +396,18 @@ const MARKDOWN_COMPONENTS: Components = {
     // For code blocks, don't add padding as <pre> already has it
     return <code className="block text-xs text-foreground" style={{ whiteSpace: 'break-spaces', fontFamily: CHAT_CODE_FONT_FAMILY }}>{restoredChildren}</code>;
   },
-  pre: ({ children }) => <pre className="bg-muted border border-border rounded-md p-3 text-xs overflow-x-auto mb-2 text-foreground [&::-webkit-scrollbar]:h-2 [&::-webkit-scrollbar-track]:bg-transparent [&::-webkit-scrollbar-thumb]:bg-border [&::-webkit-scrollbar-thumb]:rounded-full dark:[&::-webkit-scrollbar-thumb]:bg-muted-foreground/20" style={{ whiteSpace: 'break-spaces', fontFamily: CHAT_CODE_FONT_FAMILY }}>{children}</pre>,
+  pre: ({ children }) => {
+    const source = mermaidSource(children);
+    if (source) return <MermaidBlock source={source} />;
+    return (
+      <pre
+        className="bg-muted border border-border rounded-md p-3 text-xs overflow-x-auto mb-2 text-foreground [&::-webkit-scrollbar]:h-2 [&::-webkit-scrollbar-track]:bg-transparent [&::-webkit-scrollbar-thumb]:bg-border [&::-webkit-scrollbar-thumb]:rounded-full dark:[&::-webkit-scrollbar-thumb]:bg-muted-foreground/20"
+        style={{ whiteSpace: 'break-spaces', fontFamily: CHAT_CODE_FONT_FAMILY }}
+      >
+        {children}
+      </pre>
+    );
+  },
   ul: ({ children }) => {
     // Check if any of the children are task list items (contain checkboxes)
     const childrenArray = Array.isArray(children) ? children : [children];
@@ -455,7 +563,34 @@ const MARKDOWN_COMPONENTS: Components = {
     );
   },
   hr: () => <hr className="my-3 border-0 border-t border-border" />,
-  blockquote: ({ children }) => <blockquote className="border-l-4 border-border pl-3 italic text-muted-foreground text-sm leading-relaxed mb-2">{children}</blockquote>,
+  blockquote: ({ children, node }) => {
+    const type = calloutTypeFromClassName(
+      (node as { properties?: { className?: unknown } } | undefined)?.properties?.className,
+    );
+    if (!type) {
+      return (
+        <blockquote className="border-l-4 border-border pl-3 italic text-muted-foreground text-sm leading-relaxed mb-2">
+          {children}
+        </blockquote>
+      );
+    }
+    const config = CALLOUT_CONFIG[type];
+    const Icon = config.icon;
+    return (
+      <blockquote
+        className={`my-3 rounded-r-md border-l-4 px-3 py-2 ${config.container}`}
+        data-callout={type}
+      >
+        <div
+          className={`mb-1 flex items-center gap-1.5 text-xs font-semibold ${config.title}`}
+        >
+          <Icon className="h-3.5 w-3.5" aria-hidden="true" />
+          {config.label}
+        </div>
+        <div className="[&>p]:mb-0 [&>p]:last:mb-0">{children}</div>
+      </blockquote>
+    );
+  },
   input: ({ type, checked, disabled }) => {
     if (type === 'checkbox') {
       return (
@@ -473,15 +608,23 @@ const MARKDOWN_COMPONENTS: Components = {
 };
 
 const REMARK_PLUGINS: PluggableList = [remarkGfm];
+const CALLOUT_PLUGIN: Pluggable = markdownCallouts as unknown as Pluggable;
 const HIGHLIGHT_PLUGIN: Pluggable = [rehypeHighlight, { detect: true, ignoreMissing: true }];
 
-function MessageMarkdownImpl({ children, agentType, highlightQuery }: MessageMarkdownProps) {
+function MessageMarkdownImpl({
+  children,
+  agentType,
+  highlightQuery,
+  promoteConclusionHeading = true,
+}: MessageMarkdownProps) {
   const transformedContent = useMemo(
     () => preprocessContent(formatTaskNotifications(normalizeCommandOutput(children))),
     [children],
   );
   const rehypePlugins = useMemo<PluggableList>(
     () => [
+      // Tag GitHub alert blockquotes before the highlighter rewrites nodes.
+      CALLOUT_PLUGIN,
       HIGHLIGHT_PLUGIN,
       // Runs after syntax highlighting so prose text nodes are still whole
       // when we split them; a no-op when there's no active find query.
@@ -489,7 +632,10 @@ function MessageMarkdownImpl({ children, agentType, highlightQuery }: MessageMar
     ],
     [highlightQuery],
   );
-  const renderContext = useMemo(() => ({ agentType }), [agentType]);
+  const renderContext = useMemo(
+    () => ({ agentType, promoteConclusionHeading }),
+    [agentType, promoteConclusionHeading],
+  );
 
   return (
     <div className="font-mono">

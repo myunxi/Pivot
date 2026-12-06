@@ -1,9 +1,11 @@
 import { useState, useRef, useCallback } from 'react';
 import { useRouter } from 'next/navigation';
 import { useAgentDashboard } from '@/lib/contexts/agent-dashboard-context';
+import { sessionOrderTime } from '@/lib/session-order';
+import { CLOSED_STATUSES } from '@/components/dashboard/session-grouping';
 
 export function useSessionOperations(instanceId?: string) {
-  const { api, refreshData, recentInstances } = useAgentDashboard();
+  const { api, refreshData, recentInstances, sessionOrder } = useAgentDashboard();
   const router = useRouter();
 
   const renameSession = useCallback(async (sessionId: string, newName: string) => {
@@ -32,10 +34,14 @@ export function useSessionOperations(instanceId?: string) {
       let nextSessionId: string | null = null;
 
       if (navigateToNextSession && instanceId === sessionId && recentInstances.length > 1) {
-        // Sort instances by latest message time (same logic as in sidebar)
+        // Same key as the sidebar: live sessions first, then frozen recency.
         const sortedInstances = [...recentInstances].sort((a, b) => {
-          const aTime = new Date(a.latest_message_at || a.started_at).getTime();
-          const bTime = new Date(b.latest_message_at || b.started_at).getTime();
+          const rank =
+            (CLOSED_STATUSES.has(a.status) ? 1 : 0) -
+            (CLOSED_STATUSES.has(b.status) ? 1 : 0);
+          if (rank !== 0) return rank;
+          const aTime = sessionOrder.get(a.id) ?? sessionOrderTime(a);
+          const bTime = sessionOrder.get(b.id) ?? sessionOrderTime(b);
           return bTime - aTime;
         });
 
@@ -67,7 +73,7 @@ export function useSessionOperations(instanceId?: string) {
       console.error('Failed to delete session:', error);
       alert('Failed to delete session');
     }
-  }, [api, refreshData, recentInstances, instanceId, router]);
+  }, [api, refreshData, recentInstances, sessionOrder, instanceId, router]);
 
   const markAsComplete = useCallback(async (sessionId: string) => {
     if (!api) {

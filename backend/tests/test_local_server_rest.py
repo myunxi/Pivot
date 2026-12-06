@@ -1222,3 +1222,82 @@ def test_activity_stub_shape(client: TestClient) -> None:
     assert body["total_user_messages"] == 0
     assert body["total_messages"] == 0
     assert body["as_of"].endswith("Z")
+
+
+# ----------------------------------------------------------------------
+# Turns (the web turn rail)
+# ----------------------------------------------------------------------
+def test_instance_turns_returns_every_user_message_in_order(
+    client: TestClient,
+) -> None:
+    instance_id = _register(client)
+    for content in ("first", "second"):
+        posted = client.post(
+            f"/api/v1/agent-instances/{instance_id}/messages",
+            json={"content": content},
+            headers=AUTH,
+        )
+        assert posted.status_code == 200
+    agent_reply = client.post(
+        "/api/v1/messages/agent",
+        json={
+            "agent_instance_id": instance_id,
+            "content": "reply",
+            "requires_user_input": False,
+        },
+        headers=AUTH,
+    )
+    assert agent_reply.status_code == 200
+
+    response = client.get(
+        f"/api/v1/agent-instances/{instance_id}/turns", headers=AUTH
+    )
+
+    assert response.status_code == 200
+    turns = response.json()["turns"]
+    assert [turn["content"] for turn in turns] == ["first", "second"]
+    assert all(turn["sender_type"] == "USER" for turn in turns)
+
+
+def test_instance_turns_unknown_instance_is_404(client: TestClient) -> None:
+    response = client.get(
+        "/api/v1/agent-instances/missing/turns", headers=AUTH
+    )
+
+    assert response.status_code == 404
+
+
+def test_patch_instance_pinned_persists_and_broadcasts(
+    client: TestClient, store: LocalStore
+) -> None:
+    instance_id = _register(client)
+    events: list[dict] = []
+    store.add_listener(events.append)
+
+    response = client.patch(
+        f"/api/v1/agent-instances/{instance_id}",
+        json={"pinned": True},
+        headers=AUTH,
+    )
+
+    assert response.status_code == 200
+    assert response.json()["pinned_at"] is not None
+    listed = client.get("/api/v1/agent-instances", headers=AUTH).json()["items"]
+    row = next(item for item in listed if item["id"] == instance_id)
+    assert row["pinned_at"] == response.json()["pinned_at"]
+    assert any(event["body"].get("pinned_at") for event in events)
+
+
+def test_patch_instance_ignores_non_boolean_pinned(
+    client: TestClient,
+) -> None:
+    instance_id = _register(client)
+
+    response = client.patch(
+        f"/api/v1/agent-instances/{instance_id}",
+        json={"pinned": "yes"},
+        headers=AUTH,
+    )
+
+    assert response.status_code == 200
+    assert response.json()["pinned_at"] is None

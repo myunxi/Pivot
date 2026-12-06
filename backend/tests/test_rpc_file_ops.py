@@ -510,3 +510,78 @@ def test_write_file_creates_missing_parent_dir(git_repo: Path):
     assert "error" not in result
     assert (git_repo / ".vicoa" / "config.json").read_text() == "{}\n"
     assert read_file(cwd=str(git_repo), path=".vicoa/config.json")["content"] == "{}\n"
+
+
+# ---------------------------------------------------------------------------
+# Directory browsing
+# ---------------------------------------------------------------------------
+def _browse(root: Path) -> Path:
+    (root / "Beta").mkdir()
+    (root / "alpha").mkdir()
+    (root / "notes.txt").write_text("x")
+    (root / "link-to-alpha").symlink_to(root / "alpha")
+    (root / "broken-link").symlink_to(root / "missing")
+    return root
+
+
+def test_list_directories_returns_only_dirs_sorted(tmp_path: Path):
+    from vicoa.rpc.file_ops import list_directories
+
+    root = _browse(tmp_path)
+
+    result = list_directories(str(root))
+
+    assert result["path"] == str(root)
+    assert result["parent"] == str(root.parent)
+    assert [entry["name"] for entry in result["entries"]] == [
+        "alpha",
+        "Beta",
+        "link-to-alpha",
+    ]
+    assert result["entries"][0]["path"] == str(root / "alpha")
+
+
+def test_list_directories_empty_path_defaults_to_home():
+    from vicoa.rpc.file_ops import list_directories
+
+    result = list_directories(None)
+
+    assert result["path"] == result["home"]
+    assert isinstance(result["entries"], list)
+
+
+def test_list_directories_errors(tmp_path: Path):
+    from vicoa.rpc.file_ops import list_directories
+
+    missing = tmp_path / "missing"
+    assert list_directories(str(missing)) == {"error": "path_not_found"}
+
+    file_path = tmp_path / "file.txt"
+    file_path.write_text("x")
+    assert list_directories(str(file_path)) == {"error": "not_a_directory"}
+
+
+def test_create_directory_creates_one_level(tmp_path: Path):
+    from vicoa.rpc.file_ops import create_directory
+
+    result = create_directory(str(tmp_path), "new-folder")
+
+    assert result == {"path": str(tmp_path / "new-folder")}
+    assert (tmp_path / "new-folder").is_dir()
+
+
+@pytest.mark.parametrize("name", ["", ".", "..", "a/b", "a\x00b"])
+def test_create_directory_rejects_invalid_names(tmp_path: Path, name: str):
+    from vicoa.rpc.file_ops import create_directory
+
+    assert create_directory(str(tmp_path), name) == {"error": "invalid_name"}
+
+
+def test_create_directory_rejects_existing_and_missing_parent(tmp_path: Path):
+    from vicoa.rpc.file_ops import create_directory
+
+    (tmp_path / "existing").mkdir()
+    assert create_directory(str(tmp_path), "existing") == {"error": "exists"}
+    assert create_directory(str(tmp_path / "missing"), "new") == {
+        "error": "path_not_found"
+    }

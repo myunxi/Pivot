@@ -95,6 +95,7 @@ import type { MachineAgentModelsCache } from '@/lib/backend-api';
 import { readAvailableAgents } from '@/lib/desktop-agent-scan';
 import { machineSupportsProviderConfig, readAgentLabels, rpcProviderProbe } from '@/lib/desktop-provider-config';
 import { DirectoryPickerPopover } from '@/components/dashboard/directory-picker-popover';
+import { machineSupportsDirectoryBrowse } from '@/lib/directory-browse';
 import { AddToChatMenu } from '@/components/dashboard/add-to-chat-menu';
 import { ChatUsageIndicator } from '@/components/chat-usage-indicator';
 import {
@@ -2277,6 +2278,9 @@ function NewSessionContent() {
               onChange={setDirectory}
               projects={pickerProjects}
               selectedProjectId={directoryProject?.project.id ?? null}
+              machineId={selectedMachineId || null}
+              canBrowse={!!currentMachine && machineSupportsDirectoryBrowse(currentMachine)}
+              homeDir={currentMachine?.home_dir ?? null}
               disabled={!api || machines.length === 0 || !isOnline}
             >
               <button

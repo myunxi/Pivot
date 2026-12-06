@@ -32,3 +32,28 @@ export function shouldShowStopButton({
 }: StopButtonInput): boolean {
   return canInterrupt && agentActive && !hasComposerContent && !disabled;
 }
+
+/**
+ * Whether the textarea should be disabled.
+ *
+ * A send in flight deliberately does NOT lock it: disabling the focused
+ * textarea makes the browser drop focus, and re-focusing after the POST
+ * resolves is unreliable — the user loses their draft cursor.
+ */
+export function shouldLockComposerInput({
+  disabled,
+  canSendMessage,
+}: {
+  disabled: boolean;
+  canSendMessage: boolean;
+}): boolean {
+  return disabled || !canSendMessage;
+}
+
+/**
+ * Enter must not clear the draft while a POST is in flight: the parent rejects
+ * the send, but the composer would already have emptied itself.
+ */
+export function composerSubmitBlocked(isSending: boolean): boolean {
+  return isSending;
+}

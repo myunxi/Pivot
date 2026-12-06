@@ -135,6 +135,30 @@ def test_update_rejects_unknown_state(store: PivotStore) -> None:
         store.update_ticket(ticket.id, state="wandering")
 
 
+def test_transition_ticket_is_compare_and_set(store: PivotStore) -> None:
+    event, _ = add_event(store)
+    ticket = create_ticket(store, event.id)
+
+    moved = store.transition_ticket(
+        ticket.id, from_states={"queued"}, state=TicketState.RUNNING
+    )
+    stale = store.transition_ticket(
+        ticket.id, from_states={"queued"}, state=TicketState.DONE
+    )
+
+    assert moved is not None
+    assert moved.state == "running"
+    assert stale is None
+    assert store.require_ticket(ticket.id).state == "running"
+
+    with pytest.raises(ValueError, match="from_states"):
+        store.transition_ticket(ticket.id, from_states=set(), state=TicketState.DONE)
+    with pytest.raises(TicketNotFoundError):
+        store.transition_ticket(
+            "tkt-missing", from_states={"running"}, state=TicketState.DONE
+        )
+
+
 def test_list_tickets_filters_orders_and_limits(store: PivotStore) -> None:
     event, _ = add_event(store)
     first = create_ticket(store, event.id, title="first")
@@ -195,13 +219,160 @@ def test_delete_ticket_removes_records(store: PivotStore) -> None:
     ticket = create_ticket(store, event.id)
     store.add_run(ticket.id, status="running")
     store.audit(actor="dashboard", action="ticket.created", ticket_id=ticket.id)
+    store.save_ticket_result(
+        ticket.id,
+        summary="done",
+        result_md="# Result",
+        result_json=None,
+        diff="diff",
+        human_review=("check",),
+    )
+    store.add_acceptance_run(
+        ticket.id,
+        attempt=1,
+        command="pytest",
+        exit_code=0,
+        duration_ms=5,
+        output="ok",
+        log_path=None,
+        started_at="2026-11-19T00:00:00Z",
+        finished_at="2026-11-19T00:00:01Z",
+    )
 
     assert store.delete_ticket(ticket.id) is True
     assert store.delete_ticket(ticket.id) is False
     assert store.get_ticket(ticket.id) is None
     assert store.list_runs(ticket.id) == []
     assert store.list_audit(ticket.id) == []
+    assert store.get_ticket_result(ticket.id) is None
+    assert store.list_acceptance_runs(ticket.id) == []
     assert store.get_event(event.id) is None
+
+
+def test_ticket_result_roundtrip(store: PivotStore) -> None:
+    event, _ = add_event(store)
+    ticket = create_ticket(store, event.id)
+
+    saved = store.save_ticket_result(
+        ticket.id,
+        summary="summary",
+        result_md="# Result",
+        result_json='{"status": "done"}',
+        diff="diff --git",
+        human_review=("抽查样本", "确认假设"),
+    )
+
+    assert saved.ticket_id == ticket.id
+    assert saved.result_md == "# Result"
+    assert saved.human_review == ("抽查样本", "确认假设")
+    assert store.get_ticket_result(ticket.id) == saved
+
+    replaced = store.save_ticket_result(
+        ticket.id,
+        summary=None,
+        result_md=None,
+        result_json=None,
+        diff=None,
+        human_review=(),
+    )
+    assert replaced.summary is None
+    assert replaced.human_review == ()
+    assert store.get_ticket_result(ticket.id) == replaced
+
+
+def test_ticket_result_requires_known_ticket(store: PivotStore) -> None:
+    with pytest.raises(TicketNotFoundError):
+        store.save_ticket_result(
+            "tkt-missing",
+            summary=None,
+            result_md=None,
+            result_json=None,
+            diff=None,
+            human_review=(),
+        )
+
+
+def test_acceptance_runs_roundtrip(store: PivotStore) -> None:
+    event, _ = add_event(store)
+    ticket = create_ticket(store, event.id)
+
+    first = store.add_acceptance_run(
+        ticket.id,
+        attempt=1,
+        command="pytest -q",
+        exit_code=1,
+        duration_ms=120,
+        output="1 failed",
+        log_path="/tmp/one.log",
+        started_at="2026-11-19T00:00:00Z",
+        finished_at="2026-11-19T00:00:01Z",
+    )
+    second = store.add_acceptance_run(
+        ticket.id,
+        attempt=2,
+        command="pytest -q",
+        exit_code=0,
+        duration_ms=80,
+        output="1 passed",
+        log_path="/tmp/two.log",
+        started_at="2026-11-19T00:01:00Z",
+        finished_at="2026-11-19T00:01:01Z",
+    )
+
+    assert first.id.startswith("acc-")
+    assert store.list_acceptance_runs(ticket.id) == [first, second]
+
+
+def test_list_tickets_by_states(store: PivotStore) -> None:
+    event, _ = add_event(store)
+    running = create_ticket(store, event.id, title="running")
+    review = create_ticket(store, event.id, title="review")
+    store.update_ticket(running.id, state=TicketState.RUNNING)
+    store.update_ticket(review.id, state=TicketState.REVIEW)
+
+    watched = store.list_tickets_by_states({"running", "spawning"})
+
+    assert [ticket.id for ticket in watched] == [running.id]
+    assert store.list_tickets_by_states(set()) == []
+
+
+def test_v1_store_migrates_to_v2(tmp_path: Path) -> None:
+    path = tmp_path / "store.db"
+    first = PivotStore(path, data_dir=tmp_path / "data")
+    event, _ = add_event(first)
+    ticket = create_ticket(first, event.id)
+    first.close()
+
+    import sqlite3
+
+    conn = sqlite3.connect(path)
+    conn.execute("DROP TABLE acceptance_runs")
+    conn.execute("DROP TABLE ticket_results")
+    conn.execute("PRAGMA user_version = 1")
+    conn.commit()
+    conn.close()
+
+    second = PivotStore(path, data_dir=tmp_path / "data")
+    try:
+        assert second.get_ticket(ticket.id) is not None
+        result = second.save_ticket_result(
+            ticket.id,
+            summary="migrated",
+            result_md=None,
+            result_json=None,
+            diff=None,
+            human_review=(),
+        )
+        assert result.summary == "migrated"
+    finally:
+        second.close()
+
+    conn = sqlite3.connect(path)
+    try:
+        version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+    finally:
+        conn.close()
+    assert version == 2
 
 
 def test_write_input_creates_private_files(store: PivotStore, tmp_path: Path) -> None:

@@ -1,13 +1,21 @@
 "use client";
 
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useCallback } from "react";
 import { Check, Folder, FolderOpen } from "lucide-react";
 
 import { ProjectIcon } from "@/components/dashboard/task-ui";
+import { DirectoryBrowsePanel } from "@/components/dashboard/directory-browse-panel";
 import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { StartEllipsisText } from "@/components/ui/start-ellipsis-text";
 import type { ProjectResponse } from "@/lib/backend-api";
+import {
+  browseStartPath,
+  describeDirectoryError,
+  rpcCreateDirectory,
+  rpcListDirectories,
+  type DirectoryListing,
+} from "@/lib/directory-browse";
 import { getDesktopShellBridge } from "@/lib/desktop-shell";
 
 /**
@@ -41,6 +49,12 @@ export interface DirectoryPickerPopoverProps {
    * project-directory link, where a project list is not the point. */
   recentDirectories?: string[];
   disabled?: boolean;
+  /** Machine whose daemon serves the folder browser. */
+  machineId?: string | null;
+  /** True only when that daemon advertises `directory-browse`. */
+  canBrowse?: boolean;
+  /** Fallback start folder when no path is configured yet. */
+  homeDir?: string | null;
   /** Card-style trigger rendered when the popover is closed. */
   children: React.ReactNode;
 }
@@ -52,17 +66,83 @@ export function DirectoryPickerPopover({
   selectedProjectId = null,
   recentDirectories = [],
   disabled,
+  machineId = null,
+  canBrowse = false,
+  homeDir = null,
   children,
 }: DirectoryPickerPopoverProps) {
   const [open, setOpen] = useState(false);
   const [draft, setDraft] = useState(value);
   const inputRef = useRef<HTMLInputElement>(null);
+  const [browse, setBrowse] = useState<DirectoryListing | null>(null);
+  const [browseLoading, setBrowseLoading] = useState(false);
+  const [browseError, setBrowseError] = useState<string | null>(null);
+  const browseRequestRef = useRef(0);
 
   // Reset the draft whenever the popover opens or the external value changes
   // while closed — keeps the popover stateless across opens.
   useEffect(() => {
     if (open) setDraft(value);
   }, [open, value]);
+
+  const loadDirectory = useCallback(
+    async (target: string, allowFallback = true) => {
+      if (!machineId) return;
+      const request = browseRequestRef.current + 1;
+      browseRequestRef.current = request;
+      setBrowseLoading(true);
+      setBrowseError(null);
+      try {
+        const listing = await rpcListDirectories(machineId, target);
+        if (request !== browseRequestRef.current) return;
+        setBrowse(listing);
+        setDraft(listing.path);
+      } catch (err) {
+        if (request !== browseRequestRef.current) return;
+        // A stale remembered folder should not dead-end the picker: retry the
+        // configured/home start once, and only then surface the error.
+        const fallback = homeDir?.trim() || '~';
+        if (allowFallback && fallback && target !== fallback) {
+          await loadDirectory(fallback, false);
+          return;
+        }
+        setBrowse(null);
+        setBrowseError(describeDirectoryError(err));
+      } finally {
+        if (request === browseRequestRef.current) setBrowseLoading(false);
+      }
+    },
+    [machineId, homeDir],
+  );
+
+  // Load the first folder each time the popover opens.
+  useEffect(() => {
+    if (!open) {
+      browseRequestRef.current += 1;
+      setBrowse(null);
+      setBrowseLoading(false);
+      setBrowseError(null);
+      return;
+    }
+    if (!canBrowse || !machineId) return;
+    void loadDirectory(browseStartPath(value, homeDir));
+    // `value` is read only when opening; following it would fight the draft.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, canBrowse, machineId, homeDir, loadDirectory]);
+
+  const createFolder = useCallback(
+    async (name: string): Promise<string | null> => {
+      if (!machineId || !browse) return "Cannot create a folder here.";
+      try {
+        const created = await rpcCreateDirectory(machineId, browse.path, name);
+        await loadDirectory(created.path);
+        return null;
+      } catch (err) {
+        return describeDirectoryError(err);
+      }
+    },
+    [machineId, browse, loadDirectory],
+  );
 
   const commit = (next: string) => {
     const trimmed = next.trim();
@@ -157,6 +237,23 @@ export function DirectoryPickerPopover({
                 </button>
               ))}
             </div>
+          </div>
+        )}
+
+        {canBrowse && machineId && (
+          <div>
+            <div className="-mx-3 mb-2 h-px bg-border" />
+            <DirectoryBrowsePanel
+              path={browse?.path ?? draft}
+              parent={browse?.parent ?? null}
+              home={browse?.home ?? homeDir}
+              entries={browse?.entries ?? []}
+              loading={browseLoading}
+              error={browseError}
+              onNavigate={(next) => void loadDirectory(next)}
+              onSelect={commit}
+              onCreate={createFolder}
+            />
           </div>
         )}
 

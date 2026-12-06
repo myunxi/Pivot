@@ -637,6 +637,12 @@ ENDPOINTS: list[Endpoint] = [
         lambda c, w: c.get(f"/api/v1/agent-instances/{w.instance.id}/messages"),
     ),
     Endpoint(
+        "GET /agent-instances/{id}/turns",
+        "sessions",
+        "viewer",
+        lambda c, w: c.get(f"/api/v1/agent-instances/{w.instance.id}/turns"),
+    ),
+    Endpoint(
         "POST /agent-instances/{id}/messages",
         "sessions",
         "editor",
@@ -1033,6 +1039,7 @@ def test_every_dashboard_route_is_in_the_matrix_or_owner_only():
         "/tasks/{task_id}/reactions": "/tasks/{id}/reactions",
         "/agent-instances/{instance_id}": "/agent-instances/{id}",
         "/agent-instances/{instance_id}/messages": "/agent-instances/{id}/messages",
+        "/agent-instances/{instance_id}/turns": "/agent-instances/{id}/turns",
         "/agent-instances/{instance_id}/messages/{message_id}/cancel": "/agent-instances/{id}/messages/{mid}/cancel",
         "/agent-instances/{instance_id}/messages/{message_id}/steer": "/agent-instances/{id}/messages/{mid}/steer",
         "/agent-instances/{instance_id}/status": "/agent-instances/{id}/status",

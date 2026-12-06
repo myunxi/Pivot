@@ -26,6 +26,8 @@ export interface TurnActivityItem {
   stepCount: number;
   complete: boolean;
   live: boolean;
+  /** Wall-clock span of the turn; null when timestamps cannot be compared. */
+  durationMs: number | null;
 }
 
 export type TranscriptItem =
@@ -75,6 +77,37 @@ function isFoldable(item: TranscriptItem): boolean {
   return true;
 }
 
+/** Leading bold `**结论：**` (colon optional, full-width or ASCII). */
+export const LEADING_CONCLUSION_REGEX = /^\s*\*\*\s*结论[：:]?\s*\*\*/;
+
+/**
+ * Whether an agent message opens with the conclusion label. Only message rows
+ * count; user messages and thinking cards are never treated as conclusions.
+ */
+export function opensWithConclusion(item: TranscriptItem): boolean {
+  if (item.type !== 'message') return false;
+  if (isUserMessage(item.message)) return false;
+  if (parseThinkingPayload(item.message)) return false;
+  return LEADING_CONCLUSION_REGEX.test(getMessageVisibleText(item.message));
+}
+
+/**
+ * Earlier `**结论：**` headings inside a turn, suppressed so only the turn's
+ * final conclusion keeps the heading treatment.
+ */
+export function suppressedConclusionHeadingIds(
+  items: readonly TranscriptItem[],
+): Set<string> {
+  const suppressed = new Set<string>();
+  for (const turn of splitTurns(items)) {
+    const conclusions = turn.filter(opensWithConclusion);
+    for (const item of conclusions.slice(0, -1)) {
+      if (item.type === 'message') suppressed.add(item.message.id);
+    }
+  }
+  return suppressed;
+}
+
 /** Split at user messages; leading agent output with no user message is a turn. */
 function splitTurns(items: readonly TranscriptItem[]): TranscriptItem[][] {
   const turns: TranscriptItem[][] = [];
@@ -91,10 +124,55 @@ function splitTurns(items: readonly TranscriptItem[]): TranscriptItem[][] {
   return turns;
 }
 
+function collectTurnMessages(
+  items: readonly TranscriptItem[],
+  output: MessageResponse[],
+): void {
+  for (const item of items) {
+    if (item.type === 'message') {
+      output.push(item.message);
+    } else if (item.type === 'tool-group' || item.type === 'subagent-group') {
+      output.push(...item.messages);
+    } else if (item.type === 'turn-activity') {
+      collectTurnMessages(item.items, output);
+    }
+  }
+}
+
+/**
+ * Wall-clock span of a turn: latest minus earliest parseable `created_at`.
+ * Needs at least two timestamps; otherwise there is nothing to measure.
+ */
+export function turnDurationMs(turn: readonly TranscriptItem[]): number | null {
+  const messages: MessageResponse[] = [];
+  collectTurnMessages(turn, messages);
+  const times: number[] = [];
+  for (const message of messages) {
+    const time = new Date(message.created_at).getTime();
+    if (Number.isFinite(time)) times.push(time);
+  }
+  if (times.length < 2) return null;
+  return Math.max(...times) - Math.min(...times);
+}
+
+/** `45s`, `1m 24s`, `1h 05m`; under a second reads as `1s`. */
+export function formatTurnDuration(ms: number | null): string | null {
+  if (ms === null || !Number.isFinite(ms) || ms < 0) return null;
+  const totalSeconds = Math.max(1, Math.round(ms / 1000));
+  if (totalSeconds < 60) return `${totalSeconds}s`;
+  if (totalSeconds < 3600) {
+    const seconds = totalSeconds % 60;
+    return `${Math.floor(totalSeconds / 60)}m ${String(seconds).padStart(2, '0')}s`;
+  }
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  return `${Math.floor(totalSeconds / 3600)}h ${String(minutes).padStart(2, '0')}m`;
+}
+
 function foldTurn(
   turn: TranscriptItem[],
   complete: boolean,
   live: boolean,
+  durationMs: number | null,
 ): TranscriptItem[] {
   // Only the last prose is the answer; earlier prose is process output.
   let answerIndex = -1;
@@ -120,6 +198,7 @@ function foldTurn(
       stepCount: pending.length,
       complete,
       live,
+      durationMs,
     });
     pending = [];
   };
@@ -144,7 +223,14 @@ export function foldSettledTurns(
   const liveIndex = options.liveTurn && turns.length > 0 ? turns.length - 1 : -1;
   const output: TranscriptItem[] = [];
   turns.forEach((turn, index) => {
-    output.push(...foldTurn(turn, turn.some(isAgentProse), index === liveIndex));
+    output.push(
+      ...foldTurn(
+        turn,
+        turn.some(isAgentProse),
+        index === liveIndex,
+        turnDurationMs(turn),
+      ),
+    );
   });
   return output;
 }
@@ -162,10 +248,14 @@ export function turnIsLive(signals: {
 }
 
 export function turnActivityLabel(
-  item: Pick<TurnActivityItem, 'stepCount' | 'live'>,
+  item: Pick<TurnActivityItem, 'stepCount' | 'live'> & {
+    durationMs?: number | null;
+  },
   activityText?: string | null,
 ): string {
-  const steps = `${item.stepCount} ${item.stepCount === 1 ? 'step' : 'steps'}`;
+  const count = `${item.stepCount} ${item.stepCount === 1 ? 'step' : 'steps'}`;
+  const duration = formatTurnDuration(item.durationMs ?? null);
+  const steps = duration ? `${count} · 本轮执行耗时 ${duration}` : count;
   if (!item.live) return steps;
   const base = `Working · ${steps}`;
   return activityText ? `${base} (${activityText})` : base;

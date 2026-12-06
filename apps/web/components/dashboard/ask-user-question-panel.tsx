@@ -225,9 +225,16 @@ type AskUserQuestionPanelProps = {
   message: MessageResponse;
   onSubmit?: (payload: AskUserQuestionSubmitPayload) => void;
   onCancel?: (messageId: string) => void;
+  /** The user has already replied; the panel is display-only. */
+  answered?: boolean;
 };
 
-export function AskUserQuestionPanel({ message, onSubmit, onCancel }: AskUserQuestionPanelProps) {
+export function AskUserQuestionPanel({
+  message,
+  onSubmit,
+  onCancel,
+  answered = false,
+}: AskUserQuestionPanelProps) {
   const askUserQuestion = parseAskUserQuestionPayload(message);
   const [activeTab, setActiveTab] = useState(0);
   // Seeded on the first render, not only in the effect below: a free-text
@@ -254,6 +261,7 @@ export function AskUserQuestionPanel({ message, onSubmit, onCancel }: AskUserQue
   };
 
   const handleSubmit = () => {
+    if (answered) return;
     onSubmit?.({
       message_id: message.id,
       answers: askUserQuestion.questions.map((question, index) => {
@@ -343,6 +351,7 @@ export function AskUserQuestionPanel({ message, onSubmit, onCancel }: AskUserQue
             return (
               <button
                 key={`${message.id}-ask-option-${activeTab}-${optionIndex}`}
+                disabled={answered}
                 onClick={() => {
                   setAnswers((prev) => {
                     const next = [...prev];
@@ -372,8 +381,8 @@ export function AskUserQuestionPanel({ message, onSubmit, onCancel }: AskUserQue
                   });
                 }}
                 className={`block w-full rounded-lg px-3 py-2 text-left transition-colors ${
-                  isSelected ? 'bg-foreground/10' : 'hover:bg-muted/40'
-                }`}
+                  answered ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'
+                } ${isSelected ? 'bg-foreground/10' : 'hover:bg-muted/40'}`}
               >
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0">
@@ -386,6 +395,7 @@ export function AskUserQuestionPanel({ message, onSubmit, onCancel }: AskUserQue
             );
           })}
           <button
+            disabled={answered}
             onClick={() => {
               setAnswers((prev) => {
                 const next = [...prev];
@@ -398,8 +408,8 @@ export function AskUserQuestionPanel({ message, onSubmit, onCancel }: AskUserQue
               });
             }}
             className={`block w-full rounded-lg px-3 py-2 text-left transition-colors ${
-              answers[activeTab]?.mode === 'text' ? 'bg-foreground/10' : 'hover:bg-muted/40'
-            }`}
+              answered ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'
+            } ${answers[activeTab]?.mode === 'text' ? 'bg-foreground/10' : 'hover:bg-muted/40'}`}
           >
             <div className="flex items-center justify-between gap-2">
               <div className="text-xs font-medium text-foreground font-mono">Type something</div>
@@ -411,6 +421,7 @@ export function AskUserQuestionPanel({ message, onSubmit, onCancel }: AskUserQue
           {answers[activeTab]?.mode === 'text' && (
             <textarea
               value={currentAnswerText(answers[activeTab])}
+              disabled={answered}
               onChange={(event) => {
                 const value = event.target.value;
                 setAnswers((prev) => {
@@ -428,18 +439,27 @@ export function AskUserQuestionPanel({ message, onSubmit, onCancel }: AskUserQue
       </div>
 
       <div className="mt-3 flex items-center gap-1.5">
-        <button
-          onClick={handleSubmit}
-          className="cursor-pointer rounded-md bg-foreground/15 px-3 py-1.5 text-xs font-mono text-foreground transition-colors hover:bg-foreground/25"
-        >
-          Submit
-        </button>
-        <button
-          onClick={() => onCancel?.(message.id)}
-          className="cursor-pointer rounded-md px-3 py-1.5 text-xs font-mono text-muted-foreground transition-colors hover:bg-muted/40 hover:text-foreground"
-        >
-          Cancel
-        </button>
+        {answered ? (
+          <span className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-mono text-muted-foreground">
+            <Check className="h-3.5 w-3.5" aria-hidden="true" />
+            Answered
+          </span>
+        ) : (
+          <>
+            <button
+              onClick={handleSubmit}
+              className="cursor-pointer rounded-md bg-foreground/15 px-3 py-1.5 text-xs font-mono text-foreground transition-colors hover:bg-foreground/25"
+            >
+              Submit
+            </button>
+            <button
+              onClick={() => onCancel?.(message.id)}
+              className="cursor-pointer rounded-md px-3 py-1.5 text-xs font-mono text-muted-foreground transition-colors hover:bg-muted/40 hover:text-foreground"
+            >
+              Cancel
+            </button>
+          </>
+        )}
       </div>
     </div>
   );

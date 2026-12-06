@@ -22,6 +22,7 @@ DEFAULT_SERVE_HOST = "127.0.0.1"
 DEFAULT_SERVE_PORT = 8787
 DEFAULT_DAEMON_URL = "http://127.0.0.1:8765"
 DEFAULT_CONCURRENCY_LIMIT = 4
+DEFAULT_WATCH_INTERVAL = 5.0
 
 
 def _path_from_env(env: Mapping[str, str], name: str) -> Path | None:
@@ -44,6 +45,17 @@ def _int_from_env(env: Mapping[str, str], name: str, default: int) -> int:
     return value
 
 
+def _float_from_env(env: Mapping[str, str], name: str, default: float) -> float:
+    raw = env.get(name)
+    if raw is None:
+        return default
+    try:
+        value = float(raw.strip())
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(f"{name} must be a number, got {raw!r}") from exc
+    return value
+
+
 @dataclass(frozen=True)
 class PivotConfig:
     data_dir: Path
@@ -54,6 +66,7 @@ class PivotConfig:
     serve_host: str = DEFAULT_SERVE_HOST
     serve_port: int = DEFAULT_SERVE_PORT
     concurrency_limit: int = DEFAULT_CONCURRENCY_LIMIT
+    watch_interval: float = DEFAULT_WATCH_INTERVAL
 
     @classmethod
     def from_env(
@@ -101,6 +114,14 @@ class PivotConfig:
             raise ConfigError(
                 f"PIVOT_CONCURRENCY_LIMIT must be at least 1, got {concurrency_limit}"
             )
+        watch_interval = _float_from_env(
+            source, "PIVOT_WATCH_INTERVAL", DEFAULT_WATCH_INTERVAL
+        )
+        if watch_interval <= 0:
+            raise ConfigError(
+                "PIVOT_WATCH_INTERVAL must be a positive number, "
+                f"got {watch_interval}"
+            )
 
         return cls(
             data_dir=data_dir,
@@ -111,6 +132,7 @@ class PivotConfig:
             serve_host=serve_host,
             serve_port=serve_port,
             concurrency_limit=concurrency_limit,
+            watch_interval=watch_interval,
         )
 
     def ensure_data_dir(self) -> None:

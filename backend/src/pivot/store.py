@@ -32,13 +32,15 @@ from .errors import (
 from .model import (
     ACTIVE_TICKET_STATES,
     AuditEntry,
+    StoredAcceptanceRun,
     StoredEvent,
     StoredRun,
     StoredTicket,
+    StoredTicketResult,
     TicketState,
 )
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 MAX_TICKET_LIMIT = 1000
 DEFAULT_TICKET_LIMIT = 30
 _SAFE_TICKET_ID = re.compile(r"[A-Za-z0-9._-]+\Z")
@@ -108,7 +110,7 @@ class PivotStore:
     def _create_schema(self) -> None:
         with self._lock, self._conn:
             version = int(self._conn.execute("PRAGMA user_version").fetchone()[0])
-            if version not in (0, SCHEMA_VERSION):
+            if version not in (0, 1, SCHEMA_VERSION):
                 raise StoreError(
                     f"unsupported pivot store version {version} "
                     f"(this build supports {SCHEMA_VERSION})"
@@ -179,6 +181,32 @@ class PivotStore:
                     rule TEXT PRIMARY KEY,
                     last_fired_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS ticket_results (
+                    ticket_id TEXT PRIMARY KEY REFERENCES tickets(id),
+                    summary TEXT,
+                    result_md TEXT,
+                    result_json TEXT,
+                    diff TEXT,
+                    human_review TEXT,
+                    collected_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS acceptance_runs (
+                    id TEXT PRIMARY KEY,
+                    ticket_id TEXT NOT NULL REFERENCES tickets(id),
+                    attempt INTEGER NOT NULL,
+                    command TEXT NOT NULL,
+                    exit_code INTEGER,
+                    duration_ms INTEGER,
+                    output TEXT,
+                    log_path TEXT,
+                    started_at TEXT NOT NULL,
+                    finished_at TEXT
+                );
+
+                CREATE INDEX IF NOT EXISTS acceptance_runs_ticket
+                    ON acceptance_runs (ticket_id, attempt);
                 """
             )
             self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
@@ -365,6 +393,59 @@ class PivotStore:
             raise TicketNotFoundError(f"unknown ticket: {ticket_id}")
         return _ticket_from_row(row)
 
+    def transition_ticket(
+        self,
+        ticket_id: str,
+        *,
+        from_states: frozenset[str] | set[str] | tuple[str, ...],
+        state: TicketState | str | None = None,
+        worktree_path: str | None | Any = _UNSET,
+        agent_instance_id: str | None | Any = _UNSET,
+        needs_human_since: str | None | Any = _UNSET,
+    ) -> StoredTicket | None:
+        """Compare-and-set the state; ``None`` when it already moved on.
+
+        The watcher, the verification worker, and the HTTP accept/reject routes
+        can all race for the same ticket. Folding the expected state into the
+        ``UPDATE`` makes exactly one of them win instead of double-spawning.
+        """
+        if not from_states:
+            raise ValueError("from_states must not be empty")
+        allowed = tuple(_state_value(value) for value in from_states)
+        assignments: dict[str, Any] = {}
+        if state is not None:
+            assignments["state"] = _state_value(state)
+        if worktree_path is not _UNSET:
+            assignments["worktree_path"] = worktree_path
+        if agent_instance_id is not _UNSET:
+            assignments["agent_instance_id"] = agent_instance_id
+        if needs_human_since is not _UNSET:
+            assignments["needs_human_since"] = needs_human_since
+        assignments["updated_at"] = _now()
+
+        columns = ", ".join(f"{column} = ?" for column in assignments)
+        placeholders = ", ".join("?" for _ in allowed)
+        values = [*assignments.values(), ticket_id, *allowed]
+        with self._lock, self._conn:
+            exists = self._conn.execute(
+                "SELECT id FROM tickets WHERE id = ?", (ticket_id,)
+            ).fetchone()
+            if exists is None:
+                raise TicketNotFoundError(f"unknown ticket: {ticket_id}")
+            cursor = self._conn.execute(
+                f"UPDATE tickets SET {columns} "
+                f"WHERE id = ? AND state IN ({placeholders})",
+                values,
+            )
+            if cursor.rowcount == 0:
+                return None
+            row = self._conn.execute(
+                "SELECT * FROM tickets WHERE id = ?", (ticket_id,)
+            ).fetchone()
+        if row is None:  # pragma: no cover - update just succeeded
+            raise TicketNotFoundError(f"unknown ticket: {ticket_id}")
+        return _ticket_from_row(row)
+
     def list_tickets(
         self,
         *,
@@ -386,7 +467,7 @@ class PivotStore:
         return [_ticket_from_row(row) for row in rows]
 
     def active_ticket_count(self) -> int:
-        """Tickets in spawning/running/needs_human — used by concurrency limits."""
+        """Tickets in spawning/running/verifying/needs_human — quota accounting."""
         placeholders = ", ".join("?" for _ in ACTIVE_TICKET_STATES)
         with self._lock:
             row = self._conn.execute(
@@ -394,6 +475,28 @@ class PivotStore:
                 tuple(ACTIVE_TICKET_STATES),
             ).fetchone()
         return int(row[0])
+
+    def list_tickets_by_states(
+        self,
+        states: frozenset[str] | set[str] | tuple[str, ...],
+        *,
+        limit: int = DEFAULT_TICKET_LIMIT,
+    ) -> list[StoredTicket]:
+        """Tickets in any of ``states``, oldest first (watcher polls this)."""
+        if not states:
+            return []
+        values = sorted(_state_value(state) for state in states)
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ValueError("limit must be a positive integer")
+        capped = min(limit, MAX_TICKET_LIMIT)
+        placeholders = ", ".join("?" for _ in values)
+        query = (
+            f"SELECT * FROM tickets WHERE state IN ({placeholders}) "
+            "ORDER BY created_at ASC, rowid ASC LIMIT ?"
+        )
+        with self._lock:
+            rows = self._conn.execute(query, (*values, capped)).fetchall()
+        return [_ticket_from_row(row) for row in rows]
 
     # ------------------------------------------------------------------
     # Runs
@@ -457,6 +560,142 @@ class PivotStore:
                 (ticket_id,),
             ).fetchall()
         return [_run_from_row(row) for row in rows]
+
+    # ------------------------------------------------------------------
+    # Verification results
+    # ------------------------------------------------------------------
+    def save_ticket_result(
+        self,
+        ticket_id: str,
+        *,
+        summary: str | None,
+        result_md: str | None,
+        result_json: str | None,
+        diff: str | None,
+        human_review: tuple[str, ...],
+    ) -> StoredTicketResult:
+        """Upsert the verifier's collected evidence for one ticket."""
+        ticket_id = _validate_ticket_id(ticket_id)
+        collected_at = _now()
+        human_review_json = json.dumps(list(human_review), ensure_ascii=False)
+        with self._lock, self._conn:
+            exists = self._conn.execute(
+                "SELECT id FROM tickets WHERE id = ?", (ticket_id,)
+            ).fetchone()
+            if exists is None:
+                raise TicketNotFoundError(f"unknown ticket: {ticket_id}")
+            self._conn.execute(
+                """
+                INSERT INTO ticket_results (
+                    ticket_id, summary, result_md, result_json, diff,
+                    human_review, collected_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (ticket_id) DO UPDATE SET
+                    summary = excluded.summary,
+                    result_md = excluded.result_md,
+                    result_json = excluded.result_json,
+                    diff = excluded.diff,
+                    human_review = excluded.human_review,
+                    collected_at = excluded.collected_at
+                """,
+                (
+                    ticket_id,
+                    summary,
+                    result_md,
+                    result_json,
+                    diff,
+                    human_review_json,
+                    collected_at,
+                ),
+            )
+            row = self._conn.execute(
+                "SELECT * FROM ticket_results WHERE ticket_id = ?", (ticket_id,)
+            ).fetchone()
+        if row is None:  # pragma: no cover - upsert just succeeded
+            raise StoreError("ticket result upsert vanished")
+        return _ticket_result_from_row(row)
+
+    def get_ticket_result(self, ticket_id: str) -> StoredTicketResult | None:
+        ticket_id = _validate_ticket_id(ticket_id)
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM ticket_results WHERE ticket_id = ?", (ticket_id,)
+            ).fetchone()
+        return None if row is None else _ticket_result_from_row(row)
+
+    # ------------------------------------------------------------------
+    # Acceptance runs
+    # ------------------------------------------------------------------
+    def add_acceptance_run(
+        self,
+        ticket_id: str,
+        *,
+        attempt: int,
+        command: str,
+        exit_code: int | None,
+        duration_ms: int | None,
+        output: str | None,
+        log_path: str | None,
+        started_at: str,
+        finished_at: str | None,
+    ) -> StoredAcceptanceRun:
+        ticket_id = _validate_ticket_id(ticket_id)
+        command = _non_empty(command, "command")
+        started_at = _non_empty(started_at, "started_at")
+        if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 1:
+            raise ValueError("attempt must be a positive integer")
+        if exit_code is not None and (
+            isinstance(exit_code, bool) or not isinstance(exit_code, int)
+        ):
+            raise ValueError("exit_code must be an integer or None")
+        if duration_ms is not None and (
+            isinstance(duration_ms, bool)
+            or not isinstance(duration_ms, int)
+            or duration_ms < 0
+        ):
+            raise ValueError("duration_ms must be a non-negative integer or None")
+        run_id = f"acc-{uuid4().hex}"
+        with self._lock, self._conn:
+            ticket = self._conn.execute(
+                "SELECT id FROM tickets WHERE id = ?", (ticket_id,)
+            ).fetchone()
+            if ticket is None:
+                raise TicketNotFoundError(f"unknown ticket: {ticket_id}")
+            self._conn.execute(
+                """
+                INSERT INTO acceptance_runs (
+                    id, ticket_id, attempt, command, exit_code, duration_ms,
+                    output, log_path, started_at, finished_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    ticket_id,
+                    attempt,
+                    command,
+                    exit_code,
+                    duration_ms,
+                    output,
+                    log_path,
+                    started_at,
+                    finished_at,
+                ),
+            )
+            row = self._conn.execute(
+                "SELECT * FROM acceptance_runs WHERE id = ?", (run_id,)
+            ).fetchone()
+        if row is None:  # pragma: no cover
+            raise StoreError("acceptance run insert vanished")
+        return _acceptance_run_from_row(row)
+
+    def list_acceptance_runs(self, ticket_id: str) -> list[StoredAcceptanceRun]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM acceptance_runs WHERE ticket_id = ? "
+                "ORDER BY attempt ASC, started_at ASC, rowid ASC",
+                (ticket_id,),
+            ).fetchall()
+        return [_acceptance_run_from_row(row) for row in rows]
 
     # ------------------------------------------------------------------
     # Audit
@@ -543,6 +782,12 @@ class PivotStore:
             if row is None:
                 return False
             event_id = row["event_id"]
+            self._conn.execute(
+                "DELETE FROM acceptance_runs WHERE ticket_id = ?", (ticket_id,)
+            )
+            self._conn.execute(
+                "DELETE FROM ticket_results WHERE ticket_id = ?", (ticket_id,)
+            )
             self._conn.execute("DELETE FROM runs WHERE ticket_id = ?", (ticket_id,))
             self._conn.execute("DELETE FROM audit WHERE ticket_id = ?", (ticket_id,))
             self._conn.execute("DELETE FROM tickets WHERE id = ?", (ticket_id,))
@@ -621,6 +866,43 @@ def _run_from_row(row: sqlite3.Row) -> StoredRun:
         attempt=row["attempt"],
         status=row["status"],
         error=row["error"],
+        started_at=row["started_at"],
+        finished_at=row["finished_at"],
+    )
+
+
+def _ticket_result_from_row(row: sqlite3.Row) -> StoredTicketResult:
+    review: tuple[str, ...] = ()
+    if row["human_review"]:
+        try:
+            decoded = json.loads(row["human_review"])
+        except json.JSONDecodeError as exc:  # pragma: no cover - internal writes
+            raise StoreError(
+                f"corrupt human_review for ticket {row['ticket_id']}"
+            ) from exc
+        if isinstance(decoded, list):
+            review = tuple(item for item in decoded if isinstance(item, str))
+    return StoredTicketResult(
+        ticket_id=row["ticket_id"],
+        summary=row["summary"],
+        result_md=row["result_md"],
+        result_json=row["result_json"],
+        diff=row["diff"],
+        human_review=review,
+        collected_at=row["collected_at"],
+    )
+
+
+def _acceptance_run_from_row(row: sqlite3.Row) -> StoredAcceptanceRun:
+    return StoredAcceptanceRun(
+        id=row["id"],
+        ticket_id=row["ticket_id"],
+        attempt=row["attempt"],
+        command=row["command"],
+        exit_code=row["exit_code"],
+        duration_ms=row["duration_ms"],
+        output=row["output"],
+        log_path=row["log_path"],
         started_at=row["started_at"],
         finished_at=row["finished_at"],
     )

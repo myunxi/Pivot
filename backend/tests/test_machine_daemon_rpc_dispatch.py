@@ -786,3 +786,30 @@ def test_startup_sweep_reclaims_a_trashed_worktree_left_by_an_earlier_daemon(
 
     assert not leftover.exists()
     assert not (workspaces_root() / "app-worktrees").exists()
+
+
+def test_list_directories_dispatched(daemon: MachineDaemon, tmp_path: Path):
+    (tmp_path / "child").mkdir()
+
+    result = daemon._handle_rpc_request(
+        {"method": "list-directories", "params": {"path": str(tmp_path)}}
+    )
+
+    assert result["path"] == str(tmp_path)
+    assert [entry["name"] for entry in result["entries"]] == ["child"]
+
+
+def test_create_directory_dispatched_and_advertised(
+    daemon: MachineDaemon, tmp_path: Path
+):
+    result = daemon._handle_rpc_request(
+        {
+            "method": "create-directory",
+            "params": {"parent": str(tmp_path), "name": "made-by-rpc"},
+        }
+    )
+
+    assert result == {"path": str(tmp_path / "made-by-rpc")}
+    assert "directory-browse" in daemon._capabilities()
+    assert "list-directories" in daemon._supported_rpc_methods()
+    assert "create-directory" in daemon._supported_rpc_methods()

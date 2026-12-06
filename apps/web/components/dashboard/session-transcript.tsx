@@ -25,6 +25,13 @@ import type { MessageResponse, PrincipalResponse } from '@/lib/backend-api';
 import { groupMessagesByDate, messageSortKey } from '@/lib/message-grouping';
 import { computeTurnEnds, type TurnMessageEntry } from '@/lib/agent-turns';
 import { shouldHideControlMessage } from '@/lib/session-control-messages';
+import { answeredAskUserQuestionIds as findAnsweredAskUserQuestionIds } from '@/lib/ask-user-question-state';
+import {
+  FIRST_ITEM_INDEX_BASE,
+  firstMessageId,
+  nextFirstItemIndex,
+  prependedRowCount,
+} from '@/lib/transcript-prepend';
 import { isInterruptControlMessage } from '@/lib/control-messages';
 import { ToolUseGroup, isToolUseContent, parseToolUse } from '@/components/dashboard/tool-use-display';
 import { SubagentGroup } from '@/components/dashboard/subagent-group';
@@ -42,6 +49,7 @@ import { isPendingQueueStatus, parseQueuePayload } from '@/components/dashboard/
 import { FileLinkProvider } from '@/components/dashboard/file-link-context';
 import {
   isUserMessage,
+  suppressedConclusionHeadingIds,
   turnActivityLabel,
   type TranscriptItem,
 } from '@/lib/turn-folding';
@@ -224,6 +232,10 @@ export interface TranscriptRowProps {
    * Only a session with more than one writer has any (collaboration §8.2).
    */
   bylines?: ReadonlyMap<string, PrincipalResponse>;
+  /** Message ids whose `结论：` heading must stay plain (earlier in the turn). */
+  suppressedConclusionIds?: ReadonlySet<string>;
+  /** AskUserQuestion message ids the user has already answered. */
+  answeredAskUserQuestionIds?: ReadonlySet<string>;
 }
 
 // flow-root keeps any margin inside the row's measured box (see computeTranscriptSpacing).
@@ -246,6 +258,8 @@ export function TranscriptRow({
   turnCopyText,
   spacing,
   bylines,
+  suppressedConclusionIds,
+  answeredAskUserQuestionIds,
   nested = false,
 }: TranscriptRowProps) {
   const agentType = resolveAgentType(agentTypeName || undefined);
@@ -321,6 +335,8 @@ export function TranscriptRow({
                 turnCopyText={turnCopyText}
                 spacing={undefined}
                 bylines={bylines}
+                suppressedConclusionIds={suppressedConclusionIds}
+                answeredAskUserQuestionIds={answeredAskUserQuestionIds}
                 nested
               />
             ))}
@@ -370,6 +386,12 @@ export function TranscriptRow({
                   onAskUserQuestionCancel={onAskUserQuestionCancel}
                   agentTypeName={agentTypeName ?? undefined}
                   projectPath={projectPath}
+                  suppressConclusionHeading={
+                    suppressedConclusionIds?.has(message.id) ?? false
+                  }
+                  askUserQuestionAnswered={
+                    answeredAskUserQuestionIds?.has(message.id) ?? false
+                  }
                   compact
                 />
               )}
@@ -392,6 +414,12 @@ export function TranscriptRow({
         agentTypeName={agentTypeName ?? undefined}
         projectPath={projectPath}
         byline={bylines?.get(item.message.id) ?? null}
+        suppressConclusionHeading={
+          suppressedConclusionIds?.has(item.message.id) ?? false
+        }
+        askUserQuestionAnswered={
+          answeredAskUserQuestionIds?.has(item.message.id) ?? false
+        }
       />
     </div>
   );
@@ -450,37 +478,6 @@ const LIST_COMPONENTS = {
   Footer: () => <div className="h-24" />,
 };
 
-// A large virtual index so prepended history can decrement it without ever
-// going negative (the react-virtuoso "firstItemIndex" idiom).
-const FIRST_ITEM_INDEX_BASE = 1_000_000;
-
-function itemMessageIds(item: TranscriptItem): string[] {
-  switch (item.type) {
-    case 'message':
-      return [item.message.id];
-    case 'tool-group':
-    case 'subagent-group':
-      return item.messages.map((m) => m.id);
-    case 'turn-activity':
-      return item.items.flatMap(itemMessageIds);
-    default:
-      return [];
-  }
-}
-
-function firstMessageId(items: TranscriptItem[]): string | null {
-  for (const item of items) {
-    const ids = itemMessageIds(item);
-    if (ids.length) return ids[0];
-  }
-  return null;
-}
-
-/** Row index of the item that carries `messageId`, or -1. */
-function indexOfMessage(items: TranscriptItem[], messageId: string): number {
-  return items.findIndex((item) => itemMessageIds(item).includes(messageId));
-}
-
 export interface SessionTranscriptProps {
   messages: MessageResponse[];
   agentTypeName?: string | null;
@@ -523,6 +520,14 @@ export function SessionTranscript({
     [grouped, agentTypeName, thinking],
   );
   const turnCopyText = useMemo(() => computeTranscriptTurns(items), [items]);
+  const suppressedConclusionIds = useMemo(
+    () => suppressedConclusionHeadingIds(items),
+    [items],
+  );
+  const answeredAskUserQuestionIds = useMemo(
+    () => findAnsweredAskUserQuestionIds(ordered),
+    [ordered],
+  );
   const rowSpacing = useMemo(() => computeTranscriptSpacing(items), [items]);
   const [expandedKeys, toggleExpanded] = useExpandedTranscriptKeys();
   const virtuosoRef = useRef<VirtuosoHandle>(null);
@@ -540,8 +545,10 @@ export function SessionTranscript({
     const previous = prevFirstMessageIdRef.current;
     const current = firstMessageId(items);
     if (previous !== null && current !== null && previous !== current) {
-      const oldIndex = indexOfMessage(items, previous);
-      if (oldIndex > 0) setFirstItemIndex((idx) => idx - oldIndex);
+      const prepended = prependedRowCount(previous, items);
+      if (prepended > 0) {
+        setFirstItemIndex((idx) => nextFirstItemIndex(idx, prepended));
+      }
     }
     prevFirstMessageIdRef.current = current;
   }, [items]);
@@ -586,6 +593,8 @@ export function SessionTranscript({
                 onToggleExpanded={toggleExpanded}
                 turnCopyText={turnCopyText}
                 spacing={rowSpacing.get(item.key)}
+                suppressedConclusionIds={suppressedConclusionIds}
+                answeredAskUserQuestionIds={answeredAskUserQuestionIds}
               />
             )}
             context={context}

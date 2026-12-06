@@ -24,7 +24,7 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/comp
 import { useAgentDashboard } from '@/lib/contexts/agent-dashboard-context';
 import { useDashboardNavigation } from '@/lib/contexts/dashboard-navigation-context';
 import { AgentInstanceDetail, MessageResponse, SessionInstanceMetadata } from '@/lib/backend-api';
-import { getInstanceDetail, postInstanceMessage } from '@/lib/agent-instance-api';
+import { getInstanceDetail, getInstanceTurns, postInstanceMessage } from '@/lib/agent-instance-api';
 import { getMessageStore } from '@/lib/message-store';
 import { useMessageStream } from '@/lib/hooks/use-ws-stream';
 import { getWsClient, type InstanceBody, type UpdatePayload } from '@/lib/ws-client';
@@ -51,9 +51,37 @@ import {
   foldSettledTurns,
   hasLiveFold,
   isFoldedTurnChild,
+  suppressedConclusionHeadingIds,
   turnIsLive,
 } from '@/lib/turn-folding';
 import { distanceFromBottom, shouldFollowOwnSend } from '@/lib/chat-scroll';
+import { answeredAskUserQuestionIds } from '@/lib/ask-user-question-state';
+import {
+  buildTurnOutline,
+  mergeTurnOutline,
+  turnForRowKey,
+  turnIndexFromMessages,
+  type TurnOutline,
+  type TurnOutlineEntry,
+} from '@/lib/turn-outline';
+import { TURN_JUMP_MAX_PAGES, planTurnJump } from '@/lib/turn-jump';
+import { TurnOutlineRail } from '@/components/dashboard/turn-outline-rail';
+import {
+  FIRST_ITEM_INDEX_BASE,
+  firstMessageId,
+  nextFirstItemIndex,
+  prependedRowCount,
+} from '@/lib/transcript-prepend';
+import {
+  clearSessionScroll,
+  findMessageAnchor,
+  planTranscriptScroll,
+  readSessionScroll,
+  saveSessionScroll,
+  topVisibleTranscriptRow,
+  type SavedSessionScroll,
+  type TranscriptScrollPlan,
+} from '@/lib/session-scroll-memory';
 import { buildForkTranscript, saveForkContext } from '@/lib/fork-session';
 import { loadFullHistory } from '@/lib/fork-history';
 import { FilesGitPanel, FilesGitPanelToggle, OpenInSubMenu, usePanelState, type OpenFileRequest, type PanelPendingAction } from '@/components/files-git-panel';
@@ -429,6 +457,28 @@ function AgentInstanceContent() {
   const [isNearBottom, setIsNearBottom] = useState(true);
   const [isLoadingOlder, setIsLoadingOlder] = useState(false);
   const isLoadingOlderRef = useRef(false);
+  // --- Turn rail / jump / scroll memory ------------------------------------
+  const [activeTurn, setActiveTurn] = useState(0);
+  const activeTurnRef = useRef(0);
+  const outlineRef = useRef<TurnOutline | null>(null);
+  // Latest virtual rows, read by jump/poll callbacks that run outside render.
+  const displayItemsRef = useRef<TranscriptItem[]>([]);
+  const [turnIndex, setTurnIndex] = useState<TurnOutlineEntry[]>([]);
+  const turnIndexRequestRef = useRef(0);
+  const [pendingTurnJumpId, setPendingTurnJumpId] = useState<string | null>(null);
+  const turnJumpGenerationRef = useRef(0);
+  // Virtuoso firstItemIndex, decremented when older rows are prepended.
+  const [firstItemIndex, setFirstItemIndex] = useState(FIRST_ITEM_INDEX_BASE);
+  const prevFirstMessageIdRef = useRef<string | null>(null);
+  // Restore plan frozen per session once rows are available.
+  const savedScrollRef = useRef<SavedSessionScroll | null>(null);
+  const restorePlanRef = useRef<{ instanceId: string; plan: TranscriptScrollPlan } | null>(null);
+  const restoreHoldRef = useRef(false);
+  const restoreAppliedRef = useRef(false);
+  const restoreSettleRef = useRef<(() => void) | null>(null);
+  // rAF-throttled scroll-position saves while the reader is off the bottom.
+  const scrollSaveRafRef = useRef<number | null>(null);
+  const scrollMemoryClearedRef = useRef(false);
   // The scroll-triggered page load in flight, if any. A fork waits for it
   // before walking the history itself: two loaders racing on the same cursor
   // would hand the store a fully-duplicate page, which it reads as "no older
@@ -826,8 +876,10 @@ function AgentInstanceContent() {
   // bottom (NOT scrollToIndex, which lands short — see stickToBottomNow).
   const scrollToBottom = useCallback(() => {
     setFollowBottom(true);
+    scrollMemoryClearedRef.current = true;
+    clearSessionScroll(instanceId);
     stickToBottomNow('smooth');
-  }, [setFollowBottom, stickToBottomNow]);
+  }, [instanceId, setFollowBottom, stickToBottomNow]);
 
   // Re-attach the moment the view is essentially back at the bottom; detach
   // only when the user themselves drives the scroller upward off the bottom.
@@ -839,9 +891,44 @@ function AgentInstanceContent() {
     lastScrollTopRef.current = top;
     const distanceFromBottom = el.scrollHeight - el.clientHeight - top;
 
+    // Turn rail highlight + scroll memory only matter once the first-paint
+    // measurement storm has settled.
+    if (viewReadyRef.current) {
+      const outline = outlineRef.current;
+      if (outline && outline.turns.length > 0) {
+        const next = followBottomRef.current
+          ? outline.turns[outline.turns.length - 1].turnNumber
+          : (() => {
+              const anchored = topVisibleTranscriptRow(el);
+              return anchored ? turnForRowKey(outline, anchored.key) : null;
+            })();
+        if (next !== null && next !== activeTurnRef.current) {
+          activeTurnRef.current = next;
+          setActiveTurn(next);
+        }
+      }
+
+      if (!followBottomRef.current) {
+        scrollMemoryClearedRef.current = false;
+        if (scrollSaveRafRef.current === null) {
+          scrollSaveRafRef.current = requestAnimationFrame(() => {
+            scrollSaveRafRef.current = null;
+            const node = scrollerElRef.current;
+            if (!node || followBottomRef.current) return;
+            const anchored = topVisibleTranscriptRow(node);
+            if (anchored) saveSessionScroll(instanceId, anchored);
+          });
+        }
+      }
+    }
+
     if (distanceFromBottom <= REATTACH_PX) {
       if (!followBottomRef.current) setFollowBottom(true);
       userScrollUpIntentRef.current = false;
+      if (!scrollMemoryClearedRef.current) {
+        scrollMemoryClearedRef.current = true;
+        clearSessionScroll(instanceId);
+      }
       return;
     }
 
@@ -855,7 +942,7 @@ function AgentInstanceContent() {
       setFollowBottom(false);
     }
     userScrollUpIntentRef.current = false;
-  }, [setFollowBottom]);
+  }, [instanceId, setFollowBottom]);
 
   const handleScrollerWheel = useCallback((event: WheelEvent) => {
     if (event.deltaY < 0) userScrollUpIntentRef.current = true;
@@ -1660,6 +1747,228 @@ function AgentInstanceContent() {
   );
   // A live fold already says "Working · N steps"; don't repeat it in the footer.
   const liveFoldVisible = useMemo(() => hasLiveFold(displayItems), [displayItems]);
+  const suppressedConclusionIds = useMemo(
+    () => suppressedConclusionHeadingIds(displayItems),
+    [displayItems],
+  );
+  const askUserQuestionAnsweredIds = useMemo(
+    () => answeredAskUserQuestionIds(orderedVisibleMessages),
+    [orderedVisibleMessages],
+  );
+
+  // --- Turn outline, index, jump, and scroll restoration -------------------
+  const localTurnOutline = useMemo(() => buildTurnOutline(displayItems), [displayItems]);
+  const outline = useMemo(
+    () => mergeTurnOutline(turnIndex, localTurnOutline),
+    [turnIndex, localTurnOutline],
+  );
+  outlineRef.current = outline;
+  displayItemsRef.current = displayItems;
+
+  const initialAnchorMessageId = useMemo(() => {
+    if (typeof window === 'undefined') return null;
+    return new URLSearchParams(window.location.search).get('message');
+  }, [instanceId]);
+
+  const savedScroll = useMemo(
+    () => readSessionScroll(instanceId),
+    [instanceId],
+  );
+  savedScrollRef.current = savedScroll;
+
+  // Freeze the restore plan with the first rows of this session. Recomputing it
+  // on every row change would chase the stream and discard the remembered row.
+  const restorePlan = useMemo(() => {
+    const frozen = restorePlanRef.current;
+    if (frozen?.instanceId === instanceId) return frozen.plan;
+    if (displayItems.length === 0) return null;
+    const plan = planTranscriptScroll({
+      items: displayItems,
+      saved: savedScroll,
+      anchorMessageId: initialAnchorMessageId,
+    });
+    restorePlanRef.current = { instanceId, plan };
+    return plan;
+  }, [displayItems, instanceId, savedScroll, initialAnchorMessageId]);
+  restoreHoldRef.current =
+    restorePlanRef.current?.instanceId === instanceId && (restorePlan?.restored ?? false);
+
+  // Apply the remembered pixel offset once the restored row has been measured.
+  restoreSettleRef.current = () => {
+    if (!restorePlan?.restored || restoreAppliedRef.current) return;
+    const el = scrollerElRef.current;
+    if (!el) return;
+    restoreAppliedRef.current = true;
+    const rowKey =
+      displayItemsRef.current[restorePlan.index]?.key ?? savedScrollRef.current?.key;
+    if (!rowKey) return;
+    const row = Array.from(el.querySelectorAll<HTMLElement>('[data-transcript-key]')).find(
+      (candidate) => candidate.dataset.transcriptKey === rowKey,
+    );
+    if (!row) return;
+    const offset = savedScrollRef.current?.offset ?? 0;
+    const delta =
+      row.getBoundingClientRect().top - el.getBoundingClientRect().top - offset;
+    if (Math.abs(delta) > 1) el.scrollTop += delta;
+  };
+
+  // A restored session must not be yanked to the bottom while Virtuoso does its
+  // first measurement pass; followOutput reads followBottomRef synchronously.
+  useEffect(() => {
+    if (!restorePlan) return;
+    setFollowBottom(!restorePlan.restored);
+  }, [restorePlan, setFollowBottom]);
+
+  // Keep Virtuoso's item index correct across prepends, or scrollToIndex and
+  // the remembered offsets are computed against a shifted size tree.
+  useEffect(() => {
+    const previous = prevFirstMessageIdRef.current;
+    const current = firstMessageId(displayItems);
+    if (previous !== null && current !== null && previous !== current) {
+      const prepended = prependedRowCount(previous, displayItems);
+      if (prepended > 0) {
+        setFirstItemIndex((index) => nextFirstItemIndex(index, prepended));
+      }
+    }
+    prevFirstMessageIdRef.current = current;
+  }, [displayItems]);
+
+  const fetchTurnIndex = useCallback(async () => {
+    const request = turnIndexRequestRef.current + 1;
+    turnIndexRequestRef.current = request;
+    try {
+      const turns = await getInstanceTurns(instanceId);
+      if (request !== turnIndexRequestRef.current) return;
+      setTurnIndex(turnIndexFromMessages(turns));
+    } catch {
+      // Older daemons may not expose the turns endpoint: the rail falls back
+      // to the locally loaded window.
+      if (request === turnIndexRequestRef.current) setTurnIndex([]);
+    }
+  }, [instanceId]);
+
+  useEffect(() => {
+    setTurnIndex([]);
+    void fetchTurnIndex();
+  }, [fetchTurnIndex]);
+
+  // A newly sent prompt is not in the fetched index yet; refetch after the
+  // local turn count settles so numbering and the rail length catch up.
+  const localTurnCount = localTurnOutline.turns.length;
+  useEffect(() => {
+    if (localTurnCount === 0) return;
+    const timer = window.setTimeout(() => void fetchTurnIndex(), 500);
+    return () => window.clearTimeout(timer);
+  }, [localTurnCount, fetchTurnIndex]);
+
+  useEffect(() => {
+    turnIndexRequestRef.current += 1;
+    turnJumpGenerationRef.current += 1;
+    setPendingTurnJumpId(null);
+    activeTurnRef.current = 0;
+    setActiveTurn(0);
+    restoreAppliedRef.current = false;
+    prevFirstMessageIdRef.current = null;
+    setFirstItemIndex(FIRST_ITEM_INDEX_BASE);
+    scrollMemoryClearedRef.current = false;
+    if (scrollSaveRafRef.current !== null) {
+      cancelAnimationFrame(scrollSaveRafRef.current);
+      scrollSaveRafRef.current = null;
+    }
+  }, [instanceId]);
+
+  useEffect(
+    () => () => {
+      turnJumpGenerationRef.current += 1;
+      if (scrollSaveRafRef.current !== null) {
+        cancelAnimationFrame(scrollSaveRafRef.current);
+        scrollSaveRafRef.current = null;
+      }
+    },
+    [],
+  );
+
+  // Once the first paint settles, highlight the turn under the viewport top —
+  // for a restored session that is the remembered row, not the last turn.
+  useEffect(() => {
+    if (!isViewReady) return;
+    const el = scrollerElRef.current;
+    const current = outlineRef.current;
+    if (!el || !current || current.turns.length === 0) return;
+    const anchored = topVisibleTranscriptRow(el);
+    const next = anchored
+      ? turnForRowKey(current, anchored.key)
+      : current.turns[current.turns.length - 1].turnNumber;
+    if (next !== activeTurnRef.current) {
+      activeTurnRef.current = next;
+      setActiveTurn(next);
+    }
+  }, [isViewReady, outline]);
+
+  const handleTurnJump = useCallback(
+    async (turn: TurnOutlineEntry) => {
+      const generation = turnJumpGenerationRef.current + 1;
+      turnJumpGenerationRef.current = generation;
+      setPendingTurnJumpId(turn.userMessageId);
+      setFollowBottom(false);
+      scrollMemoryClearedRef.current = false;
+
+      let plan: ReturnType<typeof planTurnJump> = 'load';
+      let pages = 0;
+      while (generation === turnJumpGenerationRef.current) {
+        const entry = getMessageStore().getSnapshot(instanceId);
+        const loadedIds = new Set((entry?.messages ?? []).map((message) => message.id));
+        plan = planTurnJump(turn.userMessageId, loadedIds, entry?.hasOlder ?? false);
+        if (plan !== 'load' || pages >= TURN_JUMP_MAX_PAGES) break;
+        if (olderLoadRef.current) {
+          await olderLoadRef.current;
+        } else {
+          await loadOlderMessages();
+        }
+        pages += 1;
+      }
+      if (generation !== turnJumpGenerationRef.current) return;
+      if (plan !== 'scroll') {
+        setPendingTurnJumpId(null);
+        return;
+      }
+
+      const deadline = performance.now() + 1000;
+      const correct = (index: number, frame: number) => {
+        if (generation !== turnJumpGenerationRef.current) return;
+        const el = scrollerElRef.current;
+        if (el) {
+          const row = Array.from(
+            el.querySelectorAll<HTMLElement>('[data-transcript-key]'),
+          ).find((candidate) => candidate.dataset.transcriptKey === turn.userMessageId);
+          if (row) {
+            const delta =
+              row.getBoundingClientRect().top - el.getBoundingClientRect().top;
+            if (Math.abs(delta) > 1) el.scrollTop += delta;
+          } else {
+            // Row still virtualized away: re-issue the index scroll so the
+            // estimate converges into the measured tree.
+            virtuosoRef.current?.scrollToIndex({ index, align: 'start', behavior: 'auto' });
+          }
+        }
+        if (frame + 1 < 4) requestAnimationFrame(() => correct(index, frame + 1));
+        else setPendingTurnJumpId(null);
+      };
+      const attempt = () => {
+        if (generation !== turnJumpGenerationRef.current) return;
+        const index = findMessageAnchor(displayItemsRef.current, turn.userMessageId);
+        if (index === null) {
+          if (performance.now() < deadline) requestAnimationFrame(attempt);
+          else setPendingTurnJumpId(null);
+          return;
+        }
+        virtuosoRef.current?.scrollToIndex({ index, align: 'start', behavior: 'auto' });
+        correct(index, 0);
+      };
+      requestAnimationFrame(attempt);
+    },
+    [instanceId, loadOlderMessages, setFollowBottom],
+  );
 
   const virtuosoContext = useMemo<TranscriptListContext>(
     () => ({
@@ -2015,6 +2324,14 @@ function AgentInstanceContent() {
     stabilizeTimerRef.current = setTimeout(() => {
       stabilizeTimerRef.current = null;
       if (viewReadyRef.current) return;
+      if (restoreHoldRef.current) {
+        // Restored position wins over the tail snap: reveal, then apply the
+        // remembered pixel offset on the settled row.
+        viewReadyRef.current = true;
+        setIsViewReady(true);
+        requestAnimationFrame(() => restoreSettleRef.current?.());
+        return;
+      }
       scheduleBottomAnchorSnaps(6);
       viewReadyRef.current = true;
       setIsViewReady(true);
@@ -2043,7 +2360,9 @@ function AgentInstanceContent() {
   }, [displayItems.length, hasMessageItems, armStabilize]);
 
   useEffect(() => {
-    setFollowBottom(true);
+    // A remembered position (or an explicit ?message= anchor) must survive the
+    // first measurement pass; everything else follows the tail as before.
+    setFollowBottom(savedScroll === null && initialAnchorMessageId === null);
     lastScrollTopRef.current = 0;
     userScrollUpIntentRef.current = false;
     pointerScrollActiveRef.current = false;
@@ -2064,6 +2383,12 @@ function AgentInstanceContent() {
     fallbackRevealTimerRef.current = setTimeout(() => {
       fallbackRevealTimerRef.current = null;
       if (viewReadyRef.current) return;
+      if (restoreHoldRef.current) {
+        viewReadyRef.current = true;
+        setIsViewReady(true);
+        requestAnimationFrame(() => restoreSettleRef.current?.());
+        return;
+      }
       scheduleBottomAnchorSnaps(6);
       viewReadyRef.current = true;
       setIsViewReady(true);
@@ -2071,7 +2396,7 @@ function AgentInstanceContent() {
     return () => {
       if (fallbackRevealTimerRef.current) clearTimeout(fallbackRevealTimerRef.current);
     };
-  }, [instanceId, scheduleBottomAnchorSnaps, setFollowBottom]);
+  }, [instanceId, savedScroll, initialAnchorMessageId, scheduleBottomAnchorSnaps, setFollowBottom]);
 
 
   useEffect(() => {
@@ -2831,16 +3156,18 @@ function AgentInstanceContent() {
             ref={virtuosoRef}
             scrollerRef={handleScrollerRef}
             data={displayItems}
+            firstItemIndex={firstItemIndex}
             // overscroll-none kills the rubber-band/bounce when scrolling past
             // the last message (contain only stops chaining, not the bounce).
             className="absolute inset-0 overscroll-none [&::-webkit-scrollbar]:w-2 [&::-webkit-scrollbar]:h-2 [&::-webkit-scrollbar-track]:bg-transparent [&::-webkit-scrollbar-corner]:bg-transparent [&::-webkit-scrollbar-thumb]:bg-border [&::-webkit-scrollbar-thumb]:rounded-full dark:[&::-webkit-scrollbar-thumb]:bg-muted-foreground/20"
-            // Object form with `align: 'end'` anchors the last item to the
-            // bottom of the viewport on first paint — matches what a real chat
-            // window looks like when you open it.
-            initialTopMostItemIndex={{
-              index: Math.max(0, displayItems.length - 1),
-              align: 'end',
-            }}
+            // A remembered position opens at its row; every other session
+            // anchors the last item to the bottom on first paint.
+            initialTopMostItemIndex={
+              restorePlan?.initialPosition ?? {
+                index: Math.max(0, displayItems.length - 1),
+                align: 'end',
+              }
+            }
             // Rough average row height. Tightening Virtuoso's initial estimate
             // means the first scroll offset is much closer to the real bottom,
             // so the post-measurement reflow chunks are smaller and shorter.
@@ -2915,6 +3242,8 @@ function AgentInstanceContent() {
                 turnCopyText={turnCopyText}
                 spacing={rowSpacing.get(item.key)}
                 bylines={bylines}
+                suppressedConclusionIds={suppressedConclusionIds}
+                answeredAskUserQuestionIds={askUserQuestionAnsweredIds}
               />
             )}
             context={virtuosoContext}
@@ -2940,6 +3269,19 @@ function AgentInstanceContent() {
           >
             <ArrowDown className="w-3 h-3" />
           </Button>
+        )}
+
+        {isViewReady && !fileOverlay && outline.turns.length >= 2 && (
+          <TurnOutlineRail
+            turns={outline.turns}
+            activeTurn={
+              activeTurn ||
+              outline.turns[outline.turns.length - 1]?.turnNumber ||
+              1
+            }
+            pendingTurnId={pendingTurnJumpId}
+            onJump={handleTurnJump}
+          />
         )}
 
         {/* Find-in-conversation bar. Hidden while the file overlay is up, since

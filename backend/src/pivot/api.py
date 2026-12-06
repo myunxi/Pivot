@@ -14,6 +14,7 @@ from __future__ import annotations
 import hmac
 import logging
 import os
+import queue
 import tempfile
 import threading
 from contextlib import asynccontextmanager
@@ -23,11 +24,11 @@ from typing import Any, AsyncIterator
 
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, field_validator
 
 from .config import PivotConfig
 from .engine import DispatchResult, Engine
-from .errors import ConfigError, RulesError
+from .errors import ConfigError, RulesError, TicketNotFoundError, TicketStateError
 from .model import TicketBody, TicketState
 from .rules import load_rules
 
@@ -36,12 +37,27 @@ logger = logging.getLogger("pivot.api")
 MAX_RULES_FILE_BYTES = 1024 * 1024
 DEFAULT_TICKET_LIMIT = 30
 CRON_PUMP_INTERVAL = 2.0
+VERIFY_QUEUE_POLL = 0.5
 
 
 class RulesFileBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     content: str
+
+
+class RejectBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    feedback: str
+
+    @field_validator("feedback")
+    @classmethod
+    def _feedback_must_not_be_blank(cls, value: str) -> str:
+        stripped = value.strip()
+        if stripped == "":
+            raise ValueError("feedback must not be blank")
+        return stripped
 
 
 def _ticket_payload(value: Any) -> dict[str, Any]:
@@ -72,8 +88,13 @@ def create_serve_app(
     engine: Engine,
     *,
     pump_interval: float | None = None,
+    watch_interval: float | None = None,
 ) -> FastAPI:
-    """Build the orchestration app. ``pump_interval`` starts the cron thread."""
+    """Build the orchestration app.
+
+    ``pump_interval`` starts the cron thread; ``watch_interval`` starts the
+    session watcher plus its single verification worker.
+    """
 
     def require_auth(authorization: str | None = Header(default=None)) -> None:
         if authorization is None or not authorization.lower().startswith("bearer "):
@@ -89,20 +110,41 @@ def create_serve_app(
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         stop = threading.Event()
-        thread: threading.Thread | None = None
+        threads: list[threading.Thread] = []
         if pump_interval is not None and pump_interval > 0:
-            thread = threading.Thread(
-                target=_cron_pump,
-                args=(engine, stop, pump_interval),
-                name="pivot-cron-pump",
-                daemon=True,
+            threads.append(
+                threading.Thread(
+                    target=_cron_pump,
+                    args=(engine, stop, pump_interval),
+                    name="pivot-cron-pump",
+                    daemon=True,
+                )
             )
+        if watch_interval is not None and watch_interval > 0:
+            verify_queue: queue.Queue[str] = queue.Queue()
+            threads.append(
+                threading.Thread(
+                    target=_watch_loop,
+                    args=(engine, stop, watch_interval, verify_queue),
+                    name="pivot-watcher",
+                    daemon=True,
+                )
+            )
+            threads.append(
+                threading.Thread(
+                    target=_verify_loop,
+                    args=(engine, stop, verify_queue),
+                    name="pivot-verifier",
+                    daemon=True,
+                )
+            )
+        for thread in threads:
             thread.start()
         try:
             yield
         finally:
             stop.set()
-            if thread is not None:
+            for thread in threads:
                 thread.join(timeout=5)
 
     app = FastAPI(title="Pivot orchestration", version="0.1.0", lifespan=lifespan)
@@ -238,14 +280,56 @@ def create_serve_app(
                 content={"error": f"ticket not found: {ticket_id}"},
             )
         event = engine.store.get_event(ticket.event_id)
+        result = engine.store.get_ticket_result(ticket.id)
         return {
             "ticket": _ticket_payload(ticket),
             "event": None if event is None else _event_payload(event),
             "runs": [asdict(run) for run in engine.store.list_runs(ticket.id)],
             "audit": [asdict(entry) for entry in engine.store.list_audit(ticket.id)],
+            "result": None
+            if result is None
+            else {
+                "summary": result.summary,
+                "result_md": result.result_md,
+                "result_json": result.result_json,
+                "diff": result.diff,
+                "human_review": list(result.human_review),
+                "collected_at": result.collected_at,
+            },
+            "acceptance_runs": [
+                asdict(run) for run in engine.store.list_acceptance_runs(ticket.id)
+            ],
             # Reserved: the dispatch UI does not read a receipt yet.
             "receipt": None,
         }
+
+    @router.post("/tickets/{ticket_id}/accept")
+    def accept_ticket(ticket_id: str) -> Any:
+        try:
+            ticket = engine.accept(ticket_id)
+        except TicketNotFoundError:
+            return JSONResponse(
+                status_code=404,
+                content={"error": f"ticket not found: {ticket_id}"},
+            )
+        except TicketStateError as exc:
+            return JSONResponse(status_code=409, content={"error": str(exc)})
+        return {"ticket": _ticket_payload(ticket)}
+
+    @router.post("/tickets/{ticket_id}/reject")
+    def reject_ticket(ticket_id: str, body: RejectBody) -> Any:
+        try:
+            ticket = engine.reject(ticket_id, body.feedback)
+        except TicketNotFoundError:
+            return JSONResponse(
+                status_code=404,
+                content={"error": f"ticket not found: {ticket_id}"},
+            )
+        except TicketStateError as exc:
+            return JSONResponse(status_code=409, content={"error": str(exc)})
+        except ValueError as exc:
+            return JSONResponse(status_code=400, content={"error": str(exc)})
+        return {"ticket": _ticket_payload(ticket)}
 
     @router.delete("/tickets/{ticket_id}")
     def delete_ticket(ticket_id: str) -> Any:
@@ -292,3 +376,38 @@ def _cron_pump(engine: Engine, stop: threading.Event, interval: float) -> None:
             logger.exception("pivot cron tick failed")
         if stop.wait(interval):
             return
+
+
+def _watch_loop(
+    engine: Engine,
+    stop: threading.Event,
+    interval: float,
+    verify_queue: "queue.Queue[str]",
+) -> None:
+    """Poll live sessions; hand completed ones to the verifier thread."""
+    while not stop.is_set():
+        try:
+            for outcome in engine.reconcile():
+                if outcome.state == TicketState.VERIFYING.value:
+                    verify_queue.put(outcome.ticket_id)
+        except Exception:  # noqa: BLE001 - watcher must survive a bad tick
+            logger.exception("pivot watcher tick failed")
+        if stop.wait(interval):
+            return
+
+
+def _verify_loop(
+    engine: Engine,
+    stop: threading.Event,
+    verify_queue: "queue.Queue[str]",
+) -> None:
+    """Single worker: acceptance commands are serialized on purpose."""
+    while not stop.is_set():
+        try:
+            ticket_id = verify_queue.get(timeout=VERIFY_QUEUE_POLL)
+        except queue.Empty:
+            continue
+        try:
+            engine.verify_ticket(ticket_id)
+        except Exception:  # noqa: BLE001 - one bad verification must not kill it
+            logger.exception("pivot verification failed for %s", ticket_id)

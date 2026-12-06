@@ -13,6 +13,7 @@ import {
   Trash2,
 } from 'lucide-react';
 
+import { PivotStatusBadge } from '@/components/dashboard/pivot-status-badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import {
@@ -67,36 +68,12 @@ import {
 const POLL_INTERVAL_MS = 2000;
 const TICKET_LIMIT = 30;
 
-const STATUS_STYLES: Record<string, string> = {
-  queued: 'bg-muted text-muted-foreground',
-  spawning: 'bg-blue-500/10 text-blue-600 dark:text-blue-400',
-  running: 'bg-blue-500/10 text-blue-600 dark:text-blue-400',
-  needs_human: 'bg-amber-500/10 text-amber-600 dark:text-amber-400',
-  done: 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400',
-  failed: 'bg-red-500/10 text-red-600 dark:text-red-400',
-  interrupted: 'bg-red-500/10 text-red-600 dark:text-red-400',
-  taken_over: 'bg-violet-500/10 text-violet-600 dark:text-violet-400',
-};
-
 type SubmitOutcome =
   | { kind: 'running' | 'deferred' | 'duplicate' | 'no_rule'; response: CreateTicketResponse }
   | { kind: 'error'; message: string };
 
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
-}
-
-function StatusBadge({ state }: { state: string }) {
-  return (
-    <span
-      className={cn(
-        'shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium',
-        STATUS_STYLES[state] ?? 'bg-muted text-muted-foreground',
-      )}
-    >
-      {state}
-    </span>
-  );
 }
 
 function sessionHref(ticket: PivotTicket): string | null {
@@ -654,7 +631,7 @@ export default function DispatchPage() {
                       />
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-2">
-                          <StatusBadge state={ticket.state} />
+                          <PivotStatusBadge state={ticket.state} />
                           <span className="truncate text-sm font-medium">
                             {ticket.title}
                           </span>
@@ -665,18 +642,27 @@ export default function DispatchPage() {
                           <span>{formatTicketTime(ticket.created_at)}</span>
                         </div>
                       </div>
-                      {href ? (
+                      <div className="flex shrink-0 flex-col items-end gap-1">
                         <Link
-                          href={href}
+                          href={`/dashboard/dispatch/${ticket.id}`}
                           onClick={(event) => event.stopPropagation()}
-                          className="inline-flex shrink-0 cursor-pointer items-center gap-1 text-xs text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
+                          className="inline-flex cursor-pointer items-center gap-1 text-xs text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
                         >
-                          <MessageCircle className="h-3.5 w-3.5" />
-                          {ticket.state === 'needs_human'
-                            ? 'Answer'
-                            : 'Open session'}
+                          Details
                         </Link>
-                      ) : null}
+                        {href ? (
+                          <Link
+                            href={href}
+                            onClick={(event) => event.stopPropagation()}
+                            className="inline-flex cursor-pointer items-center gap-1 text-xs text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
+                          >
+                            <MessageCircle className="h-3.5 w-3.5" />
+                            {ticket.state === 'needs_human'
+                              ? 'Answer'
+                              : 'Open session'}
+                          </Link>
+                        ) : null}
+                      </div>
                     </li>
                   );
                 })}
