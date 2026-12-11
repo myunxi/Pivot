@@ -9,6 +9,7 @@ import {
   layoutTurnTicks,
   mergeTurnOutline,
   placeTurnPreview,
+  resolveActiveTurn,
   turnAnswerPreview,
   turnForRowKey,
   turnIndexFromMessages,
@@ -245,7 +246,23 @@ describe('turnForRowKey', () => {
     expect(turnForRowKey(outline, 'a')).toBe(4);
   });
 
-  it('falls back to the first turn for an unmapped row', () => {
+  it('falls back to the turn before the loaded window for an unmapped row', () => {
+    const entry = (turnNumber: number, loaded: boolean): TurnOutlineEntry => ({
+      turnNumber,
+      userMessageId: `u${turnNumber}`,
+      question: '',
+      answerPreview: '',
+      createdAt: '',
+      loaded,
+    });
+    const outline: TurnOutline = {
+      turns: [entry(1, false), entry(79, false), entry(80, true), entry(81, true)],
+      turnByRowKey: new Map(),
+    };
+    expect(turnForRowKey(outline, 'unknown')).toBe(79);
+  });
+
+  it('falls back to the first turn when nothing is loaded yet', () => {
     const outline: TurnOutline = {
       turns: [
         {
@@ -254,12 +271,42 @@ describe('turnForRowKey', () => {
           question: '',
           answerPreview: '',
           createdAt: '',
-          loaded: true,
+          loaded: false,
         },
       ],
       turnByRowKey: new Map(),
     };
     expect(turnForRowKey(outline, 'unknown')).toBe(1);
+  });
+});
+
+describe('resolveActiveTurn', () => {
+  const outline: TurnOutline = {
+    turns: [1, 2, 3].map((turnNumber) => ({
+      turnNumber,
+      userMessageId: `u${turnNumber}`,
+      question: '',
+      answerPreview: '',
+      createdAt: '',
+      loaded: true,
+    })),
+    turnByRowKey: new Map([
+      ['u1', 1],
+      ['u2', 2],
+      ['u3', 3],
+    ]),
+  };
+
+  it('uses the last turn while following the bottom, ignoring the top row', () => {
+    expect(resolveActiveTurn(outline, 'u1', true)).toBe(3);
+  });
+
+  it('uses the top visible row when the reader scrolled up', () => {
+    expect(resolveActiveTurn(outline, 'u2', false)).toBe(2);
+  });
+
+  it('falls back to the last turn when no row is measurable', () => {
+    expect(resolveActiveTurn(outline, null, false)).toBe(3);
   });
 });
 

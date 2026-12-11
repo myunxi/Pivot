@@ -213,9 +213,35 @@ export function mergeTurnOutline(
   return { turns: merged, turnByRowKey };
 }
 
-/** Turn owning a row; unmapped rows fall back to the first turn. */
+/**
+ * Turn owning a row. Unmapped rows sit above the first user message that is on
+ * screen: either the tail of the turn just before the loaded window, or a
+ * preamble before turn one. Fall back to that preceding turn rather than
+ * jumping to the session's first turn, which may be thousands of rows away.
+ */
 export function turnForRowKey(outline: TurnOutline, key: string): number {
-  return outline.turnByRowKey.get(key) ?? outline.turns[0]?.turnNumber ?? 0;
+  const mapped = outline.turnByRowKey.get(key);
+  if (mapped !== undefined) return mapped;
+  const firstLoaded = outline.turns.find((turn) => turn.loaded);
+  if (!firstLoaded) return outline.turns[0]?.turnNumber ?? 0;
+  return firstLoaded.turnNumber > 1
+    ? firstLoaded.turnNumber - 1
+    : firstLoaded.turnNumber;
+}
+
+/**
+ * 1-based turn the viewport should highlight: the last turn while following
+ * the bottom, otherwise the turn owning `touchedKey` (the top visible row).
+ * Both writers of `activeTurn` go through this so they cannot disagree.
+ */
+export function resolveActiveTurn(
+  outline: TurnOutline,
+  touchedKey: string | null,
+  followingBottom: boolean,
+): number {
+  const lastTurn = outline.turns[outline.turns.length - 1]?.turnNumber ?? 0;
+  if (followingBottom) return lastTurn;
+  return touchedKey ? turnForRowKey(outline, touchedKey) : lastTurn;
 }
 
 const HAS_TIMEZONE = /(?:Z|[+-]\d{2}:?\d{2})$/i;

@@ -59,12 +59,17 @@ import { answeredAskUserQuestionIds } from '@/lib/ask-user-question-state';
 import {
   buildTurnOutline,
   mergeTurnOutline,
-  turnForRowKey,
+  resolveActiveTurn,
   turnIndexFromMessages,
   type TurnOutline,
   type TurnOutlineEntry,
 } from '@/lib/turn-outline';
 import { TURN_JUMP_MAX_PAGES, planTurnJump } from '@/lib/turn-jump';
+import {
+  readTurnIndexCache,
+  shouldRevalidateSession,
+  writeTurnIndexCache,
+} from '@/lib/session-cache';
 import { TurnOutlineRail } from '@/components/dashboard/turn-outline-rail';
 import {
   FIRST_ITEM_INDEX_BASE,
@@ -476,8 +481,9 @@ function AgentInstanceContent() {
   const restoreHoldRef = useRef(false);
   const restoreAppliedRef = useRef(false);
   const restoreSettleRef = useRef<(() => void) | null>(null);
-  // rAF-throttled scroll-position saves while the reader is off the bottom.
-  const scrollSaveRafRef = useRef<number | null>(null);
+  // One rAF-throttled layout pass per frame for the rail highlight and the
+  // saved scroll position (momentum scrolling fires many scroll events).
+  const scrollFrameRef = useRef<number | null>(null);
   const scrollMemoryClearedRef = useRef(false);
   // The scroll-triggered page load in flight, if any. A fork waits for it
   // before walking the history itself: two loaders racing on the same cursor
@@ -881,6 +887,40 @@ function AgentInstanceContent() {
     stickToBottomNow('smooth');
   }, [instanceId, setFollowBottom, stickToBottomNow]);
 
+  // One layout pass per animation frame for the rail highlight and the saved
+  // scroll position. Momentum scrolling fires several scroll events per frame,
+  // and each pass measures every rendered row, so doing this inline made the
+  // highlight trail the wheel.
+  const updateScrollDerivedState = useCallback(() => {
+    const node = scrollerElRef.current;
+    const outline = outlineRef.current;
+    if (!node || !outline || outline.turns.length === 0) return;
+    // Following the bottom does not need a measurement: the rail shows the
+    // last turn either way, and nothing is saved while at the bottom.
+    const anchored = followBottomRef.current ? null : topVisibleTranscriptRow(node);
+    const next = resolveActiveTurn(
+      outline,
+      anchored?.key ?? null,
+      followBottomRef.current,
+    );
+    if (next !== activeTurnRef.current) {
+      activeTurnRef.current = next;
+      setActiveTurn(next);
+    }
+    if (!followBottomRef.current) {
+      scrollMemoryClearedRef.current = false;
+      if (anchored) saveSessionScroll(instanceId, anchored);
+    }
+  }, [instanceId]);
+
+  const scheduleScrollFrame = useCallback(() => {
+    if (scrollFrameRef.current !== null) return;
+    scrollFrameRef.current = requestAnimationFrame(() => {
+      scrollFrameRef.current = null;
+      if (viewReadyRef.current) updateScrollDerivedState();
+    });
+  }, [updateScrollDerivedState]);
+
   // Re-attach the moment the view is essentially back at the bottom; detach
   // only when the user themselves drives the scroller upward off the bottom.
   const handleScrollerScroll = useCallback(() => {
@@ -891,36 +931,8 @@ function AgentInstanceContent() {
     lastScrollTopRef.current = top;
     const distanceFromBottom = el.scrollHeight - el.clientHeight - top;
 
-    // Turn rail highlight + scroll memory only matter once the first-paint
-    // measurement storm has settled.
-    if (viewReadyRef.current) {
-      const outline = outlineRef.current;
-      if (outline && outline.turns.length > 0) {
-        const next = followBottomRef.current
-          ? outline.turns[outline.turns.length - 1].turnNumber
-          : (() => {
-              const anchored = topVisibleTranscriptRow(el);
-              return anchored ? turnForRowKey(outline, anchored.key) : null;
-            })();
-        if (next !== null && next !== activeTurnRef.current) {
-          activeTurnRef.current = next;
-          setActiveTurn(next);
-        }
-      }
-
-      if (!followBottomRef.current) {
-        scrollMemoryClearedRef.current = false;
-        if (scrollSaveRafRef.current === null) {
-          scrollSaveRafRef.current = requestAnimationFrame(() => {
-            scrollSaveRafRef.current = null;
-            const node = scrollerElRef.current;
-            if (!node || followBottomRef.current) return;
-            const anchored = topVisibleTranscriptRow(node);
-            if (anchored) saveSessionScroll(instanceId, anchored);
-          });
-        }
-      }
-    }
+    // The rail highlight and scroll memory share one measurement per frame.
+    if (viewReadyRef.current) scheduleScrollFrame();
 
     if (distanceFromBottom <= REATTACH_PX) {
       if (!followBottomRef.current) setFollowBottom(true);
@@ -933,16 +945,17 @@ function AgentInstanceContent() {
     }
 
     // A decrease in scrollTop that the user actually caused (wheel up, touch
-    // drag down, or a scrollbar drag) means they want to leave the bottom.
-    // Virtuoso's own post-measurement corrections also decrease scrollTop but
-    // carry no such gesture, so they slip past this guard and we stay stuck.
+    // drag down, key scroll, or a scrollbar drag) means they want to leave the
+    // bottom. Virtuoso's own post-measurement corrections also decrease
+    // scrollTop but carry no such gesture, so they slip past this guard and we
+    // stay stuck.
     const scrolledUp = top < previousTop - 1;
     const userDriven = userScrollUpIntentRef.current || pointerScrollActiveRef.current;
     if (scrolledUp && userDriven && followBottomRef.current) {
       setFollowBottom(false);
     }
     userScrollUpIntentRef.current = false;
-  }, [instanceId, setFollowBottom]);
+  }, [instanceId, scheduleScrollFrame, setFollowBottom]);
 
   const handleScrollerWheel = useCallback((event: WheelEvent) => {
     if (event.deltaY < 0) userScrollUpIntentRef.current = true;
@@ -964,6 +977,29 @@ function AgentInstanceContent() {
   const handleScrollerPointerUp = useCallback(() => {
     pointerScrollActiveRef.current = false;
   }, []);
+  // Keyboard paging is a user-driven upward scroll too; without this the view
+  // keeps "following" the bottom and the rail stays on the last turn.
+  const handleScrollerKeyDown = useCallback((event: KeyboardEvent) => {
+    if (
+      event.key === 'PageUp' ||
+      event.key === 'Home' ||
+      event.key === 'ArrowUp'
+    ) {
+      userScrollUpIntentRef.current = true;
+    }
+  }, []);
+  // macOS overlay scrollbars do not always deliver pointerdown to the element,
+  // but the drag starts with mousedown. Release on the next window mouseup.
+  const handleScrollerMouseDown = useCallback(() => {
+    pointerScrollActiveRef.current = true;
+    window.addEventListener(
+      'mouseup',
+      () => {
+        pointerScrollActiveRef.current = false;
+      },
+      { once: true },
+    );
+  }, []);
 
   // Virtuoso owns the scroller DOM node; capture it here so we can listen for
   // raw user gestures (Virtuoso surfaces no onScroll/onWheel prop). Re-runs per
@@ -980,6 +1016,8 @@ function AgentInstanceContent() {
       previous.removeEventListener('pointerdown', handleScrollerPointerDown);
       previous.removeEventListener('pointerup', handleScrollerPointerUp);
       previous.removeEventListener('pointercancel', handleScrollerPointerUp);
+      previous.removeEventListener('keydown', handleScrollerKeyDown);
+      previous.removeEventListener('mousedown', handleScrollerMouseDown);
     }
     const element = node instanceof HTMLElement ? node : null;
     scrollerElRef.current = element;
@@ -995,6 +1033,8 @@ function AgentInstanceContent() {
       element.addEventListener('pointerdown', handleScrollerPointerDown, { passive: true });
       element.addEventListener('pointerup', handleScrollerPointerUp, { passive: true });
       element.addEventListener('pointercancel', handleScrollerPointerUp, { passive: true });
+      element.addEventListener('keydown', handleScrollerKeyDown);
+      element.addEventListener('mousedown', handleScrollerMouseDown, { passive: true });
       // Drag-selecting transcript text must work on every mousedown — see
       // lib/selection-drag-fix.ts for the Blink quirks this papers over.
       const detachFix = attachSelectionDragFix(element);
@@ -1012,6 +1052,8 @@ function AgentInstanceContent() {
     handleScrollerTouchMove,
     handleScrollerPointerDown,
     handleScrollerPointerUp,
+    handleScrollerKeyDown,
+    handleScrollerMouseDown,
   ]);
 
   const fetchInstanceDetail = useCallback(async () => {
@@ -1765,6 +1807,12 @@ function AgentInstanceContent() {
   outlineRef.current = outline;
   displayItemsRef.current = displayItems;
 
+  // Rendered-turn count, read by fetchTurnIndex through a ref so that
+  // callback's identity does not change with every streamed message.
+  const localTurnCount = localTurnOutline.turns.length;
+  const localTurnCountRef = useRef(localTurnCount);
+  localTurnCountRef.current = localTurnCount;
+
   const initialAnchorMessageId = useMemo(() => {
     if (typeof window === 'undefined') return null;
     return new URLSearchParams(window.location.search).get('message');
@@ -1836,30 +1884,49 @@ function AgentInstanceContent() {
   const fetchTurnIndex = useCallback(async () => {
     const request = turnIndexRequestRef.current + 1;
     turnIndexRequestRef.current = request;
+    // The count this request answers for: a prompt sent while it is in
+    // flight is left to the debounced refetch below.
+    const localTurnCountAtRequest = localTurnCountRef.current;
     try {
       const turns = await getInstanceTurns(instanceId);
       if (request !== turnIndexRequestRef.current) return;
-      setTurnIndex(turnIndexFromMessages(turns));
+      const entries = turnIndexFromMessages(turns);
+      writeTurnIndexCache(instanceId, entries, Date.now(), localTurnCountAtRequest);
+      setTurnIndex(entries);
     } catch {
-      // Older daemons may not expose the turns endpoint: the rail falls back
-      // to the locally loaded window.
-      if (request === turnIndexRequestRef.current) setTurnIndex([]);
+      // Older daemons may not expose the turns endpoint: keep whatever index
+      // is cached, else fall back to the locally loaded window.
+      if (request !== turnIndexRequestRef.current) return;
+      setTurnIndex(readTurnIndexCache(instanceId)?.entries ?? []);
     }
   }, [instanceId]);
 
   useEffect(() => {
-    setTurnIndex([]);
-    void fetchTurnIndex();
-  }, [fetchTurnIndex]);
+    // A cached index paints immediately; only a stale one (or a session first
+    // opened with the socket down) is refetched on mount.
+    const cached = readTurnIndexCache(instanceId);
+    setTurnIndex(cached?.entries ?? []);
+    if (
+      !cached ||
+      shouldRevalidateSession({
+        lastFetchedAt: cached.fetchedAt,
+        wsConnected: getWsClient().isConnected(),
+        now: Date.now(),
+      })
+    ) {
+      void fetchTurnIndex();
+    }
+  }, [fetchTurnIndex, instanceId]);
 
   // A newly sent prompt is not in the fetched index yet; refetch after the
-  // local turn count settles so numbering and the rail length catch up.
-  const localTurnCount = localTurnOutline.turns.length;
+  // local turn count settles so numbering and the rail length catch up. A
+  // cached index that already covers this count needs no round-trip.
   useEffect(() => {
     if (localTurnCount === 0) return;
+    if (readTurnIndexCache(instanceId)?.localTurnCount === localTurnCount) return;
     const timer = window.setTimeout(() => void fetchTurnIndex(), 500);
     return () => window.clearTimeout(timer);
-  }, [localTurnCount, fetchTurnIndex]);
+  }, [localTurnCount, fetchTurnIndex, instanceId]);
 
   useEffect(() => {
     turnIndexRequestRef.current += 1;
@@ -1871,34 +1938,38 @@ function AgentInstanceContent() {
     prevFirstMessageIdRef.current = null;
     setFirstItemIndex(FIRST_ITEM_INDEX_BASE);
     scrollMemoryClearedRef.current = false;
-    if (scrollSaveRafRef.current !== null) {
-      cancelAnimationFrame(scrollSaveRafRef.current);
-      scrollSaveRafRef.current = null;
+    if (scrollFrameRef.current !== null) {
+      cancelAnimationFrame(scrollFrameRef.current);
+      scrollFrameRef.current = null;
     }
   }, [instanceId]);
 
   useEffect(
     () => () => {
       turnJumpGenerationRef.current += 1;
-      if (scrollSaveRafRef.current !== null) {
-        cancelAnimationFrame(scrollSaveRafRef.current);
-        scrollSaveRafRef.current = null;
+      if (scrollFrameRef.current !== null) {
+        cancelAnimationFrame(scrollFrameRef.current);
+        scrollFrameRef.current = null;
       }
     },
     [],
   );
 
-  // Once the first paint settles, highlight the turn under the viewport top —
-  // for a restored session that is the remembered row, not the last turn.
+  // Once the first paint settles (and whenever the outline renumbers after the
+  // session index arrives), highlight the same turn the scroll handler would:
+  // the last turn while following the bottom, otherwise the viewport's top row.
+  // For a restored session that is the remembered row, not the last turn.
   useEffect(() => {
     if (!isViewReady) return;
     const el = scrollerElRef.current;
     const current = outlineRef.current;
     if (!el || !current || current.turns.length === 0) return;
-    const anchored = topVisibleTranscriptRow(el);
-    const next = anchored
-      ? turnForRowKey(current, anchored.key)
-      : current.turns[current.turns.length - 1].turnNumber;
+    const anchored = followBottomRef.current ? null : topVisibleTranscriptRow(el);
+    const next = resolveActiveTurn(
+      current,
+      anchored?.key ?? null,
+      followBottomRef.current,
+    );
     if (next !== activeTurnRef.current) {
       activeTurnRef.current = next;
       setActiveTurn(next);
@@ -2293,10 +2364,23 @@ function AgentInstanceContent() {
 
   useEffect(() => {
     // Cold session: this fetch fills the store before first paint (skeleton
-    // meanwhile). Cached session: the store already painted synchronously and
-    // this same fetch is the background revalidation (stale-while-revalidate).
-    fetchInstanceDetail();
-  }, [fetchInstanceDetail]);
+    // meanwhile). Cached session: the store already painted synchronously, so
+    // revalidate only when the cache is stale or the socket is down. A fresh
+    // cache on a live socket needs neither the REST round-trip nor the
+    // full-page re-hydration — the stream hook's own watermark catch-up on
+    // subscribe covers rows that arrived while this page was elsewhere.
+    setError(null);
+    const cached = getMessageStore().getSnapshot(instanceId);
+    if (
+      shouldRevalidateSession({
+        lastFetchedAt: cached?.lastFetchedAt ?? null,
+        wsConnected: getWsClient().isConnected(),
+        now: Date.now(),
+      })
+    ) {
+      void fetchInstanceDetail();
+    }
+  }, [fetchInstanceDetail, instanceId]);
 
   // Auto-focus chat input once per session. Depending on the whole `instance`
   // object would re-fire this effect on every WS-driven store write (i.e.

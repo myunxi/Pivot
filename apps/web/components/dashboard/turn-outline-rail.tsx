@@ -132,9 +132,14 @@ export function TurnOutlineRail({
               aria-label={`跳转到第 ${turn.turnNumber} 轮`}
               aria-current={active ? 'true' : undefined}
               className="group flex cursor-pointer items-center justify-end focus:outline-none"
+              // Fill the whole slot (including the visual gap) so every
+              // vertical pixel of the rail maps to a turn instead of leaving
+              // dead bands between ticks.
               style={{
-                height: tickLayout.tickHeight,
-                marginBottom: index === visibleTurns.length - 1 ? 0 : tickLayout.gap,
+                height:
+                  index === visibleTurns.length - 1
+                    ? tickLayout.tickHeight
+                    : tickLayout.tickHeight + tickLayout.gap,
               }}
             >
               <span
